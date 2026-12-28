@@ -1,9 +1,58 @@
+test "http loopback end-to-end CRUD, auth 401, validation 422, conflict 409, and missing 404" {
+    let user = Principal { subject: "bob", role: "editor" }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("tok-1", user), ItemsApp, http.Call.Loopback } {
+        init_schema()?
+
+        // 1. Auth rejection -> 401
+        let unauth_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_json(CreateItemInput { slug: "widget", name: "Widget", price_cents: 1200 })
+        let unauth_resp = http.Call.execute(unauth_req)?
+        assert unauth_resp.status == 401
+
+        // 2. Multiple validation errors accumulated -> 422 RFC 9457
+        let invalid_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_json(CreateItemInput { slug: "", name: "   ", price_cents: -10 })
+        let invalid_resp = http.Call.execute(invalid_req)?
+        assert invalid_resp.status == 422
+
+        // 3. Create item -> 201
+        let create_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_json(CreateItemInput { slug: "widget", name: "Widget", price_cents: 1200 })
+        let create_resp = http.Call.execute(create_req)?
+        assert create_resp.status == 201
+
+        // 4. Get created item -> 200
+        let get_req = http.ClientRequest.get("http://localhost/v1/items/widget")
+        let get_resp = http.Call.execute(get_req)?
+        assert get_resp.status == 200
+
+        // 5. Duplicate slug conflict -> 409
+        let dup_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_json(CreateItemInput { slug: "widget", name: "Duplicate", price_cents: 500 })
+        let dup_resp = http.Call.execute(dup_req)?
+        assert dup_resp.status == 409
+
+        // 6. Delete existing item -> 204
+        let del_req = http.ClientRequest.delete("http://localhost/v1/items/widget")
+            .with_bearer("tok-1")?
+        let del_resp = http.Call.execute(del_req)?
+        assert del_resp.status == 204
+
+        // 7. Missing item -> 404
+        let miss_req = http.ClientRequest.get("http://localhost/v1/items/widget")
+        let miss_resp = http.Call.execute(miss_req)?
+        assert miss_resp.status == 404
+    }
+}
+
 test "crud_sqlite lifecycle with Memory db and AuthUser" {
     let user = Principal { subject: "bob", role: "editor" }
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("tok-1", user) } {
         init_schema()?
 
-        // Auth guard success
         let principal = authenticate(.Some("Bearer tok-1"))?
         provide { AuthUser.Static(principal) } {
             let created = create_item(CreateItemInput {
@@ -18,7 +67,6 @@ test "crud_sqlite lifecycle with Memory db and AuthUser" {
             assert fetched.name == "Widget"
             assert fetched.price_cents == 1200
 
-            // Conflict on duplicate slug -> 409 ProblemDetails
             let dup_err = try {
                 let _ = create_item(CreateItemInput {
                     slug: "widget",
@@ -35,11 +83,9 @@ test "crud_sqlite lifecycle with Memory db and AuthUser" {
             let dup_prob = http.Problem.into_problem(move dup_err)
             assert dup_prob.status == .Some(409)
 
-            // Delete existing item
             delete_item_by_slug("widget")?
         }
 
-        // Missing item -> 404 ProblemDetails
         let miss_err = try {
             let _ = get_item_by_slug("widget")?
             ItemError.DuplicateSlug

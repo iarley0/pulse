@@ -120,5 +120,94 @@ pub fn delete_item_by_slug(slug: str) -> () needs { sql.Db, AuthUser } fails { s
     }
 }
 
-pub fn main() {
+fn handle_create(req: http.Request) -> http.Response needs { sql.Db, AuthVerifier } {
+    let auth = try authenticate(req.header("authorization"))
+    let .Ok(principal) = auth else {
+        let .Err(err) = auth else { return http.Response.status_problem(401) }
+        return http.Response.problem(move err)
+    }
+    let decoded = try req.json<CreateItemInput>()
+    let .Ok(input) = decoded else {
+        return http.Response.status_problem(400)
+    }
+    let v = validate_create_item(input)
+    if !v.is_ok() {
+        return (move v).into_response("/v1/items")
+    }
+    provide { AuthUser.Static(principal) } {
+        try {
+            let item = create_item(input)?
+            http.Response.json(201, item)
+        } catch {
+            ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
+            ItemError.NotFound => http.Response.problem(ItemError.NotFound),
+            _ => http.Response.status_problem(500),
+        }
+    }
+}
+
+fn handle_get(req: http.Request) -> http.Response needs { sql.Db } {
+    let .Some(slug) = req.param(0) else {
+        return http.Response.problem(ItemError.NotFound)
+    }
+    try {
+        let item = get_item_by_slug(slug)?
+        http.Response.json(200, item)
+    } catch {
+        ItemError.NotFound => http.Response.problem(ItemError.NotFound),
+        ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
+        _ => http.Response.status_problem(500),
+    }
+}
+
+fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, AuthVerifier } {
+    let auth = try authenticate(req.header("authorization"))
+    let .Ok(principal) = auth else {
+        let .Err(err) = auth else { return http.Response.status_problem(401) }
+        return http.Response.problem(move err)
+    }
+    let .Some(slug) = req.param(0) else {
+        return http.Response.problem(ItemError.NotFound)
+    }
+    provide { AuthUser.Static(principal) } {
+        try {
+            delete_item_by_slug(slug)?
+            http.Response.no_content()
+        } catch {
+            ItemError.NotFound => http.Response.problem(ItemError.NotFound),
+            ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
+            _ => http.Response.status_problem(500),
+        }
+    }
+}
+
+pub layer ItemsApp: http.App needs { sql.Db, AuthVerifier } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/items", 1)?
+        b.add(.Get, "/v1/items/{slug}", 2)?
+        b.add(.Delete, "/v1/items/{slug}", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id() {
+            1 => handle_create(req),
+            2 => handle_get(req),
+            3 => handle_delete(req),
+            _ => http.Response.problem(ItemError.NotFound),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let user = Principal { subject: "demo", role: "admin" }
+    try {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("demo-token", user), ItemsApp, http.Call.Loopback } {
+            init_schema()?
+            let req = http.ClientRequest.get("http://localhost/v1/items/missing")
+            let resp = http.Call.execute(req)?
+            if resp.status == 404 { 0 } else { 1 }
+        }
+    } catch {
+        _ => 1,
+    }
 }
