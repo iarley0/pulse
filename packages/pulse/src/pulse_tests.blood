@@ -1,0 +1,138 @@
+test "validator accumulates multiple field errors into RFC 9457" {
+    let v = Validator.new()
+    v.require_non_empty("slug", "   ")
+    v.require_len("slug", "a", 2, 64)
+    v.require_range_i64("limit", 500, 1, 100)
+
+    assert !v.is_ok()
+    assert v.error_count() == 3
+
+    let problem = (move v).into_problem("/v1/items")
+    assert problem.status == 422
+    assert problem.title == "Validation Failed"
+    assert problem.kind == "https://httpstatuses.io/422"
+    assert problem.instance == "/v1/items"
+    assert problem.errors.len() == 3
+    assert problem.errors[0].field == "slug"
+    assert problem.errors[0].code == "required"
+    assert problem.errors[1].field == "slug"
+    assert problem.errors[1].code == "length"
+    assert problem.errors[2].field == "limit"
+    assert problem.errors[2].code == "range"
+
+    let base = problem.to_problem_details()
+    assert base.effective_type() == "https://httpstatuses.io/422"
+}
+
+test "validator produces 422 response when invalid" {
+    let v = Validator.new()
+    v.require_len("name", "", 1, 32)
+    let resp = (move v).into_response("/v1/items")
+    assert resp.status == 422
+}
+
+test "auth extract_bearer parses valid and invalid headers" {
+    assert extract_bearer(.None) == .None
+    assert extract_bearer(.Some("Basic abc")) == .None
+    assert extract_bearer(.Some("Bearer    ")) == .None
+    assert extract_bearer(.Some("Bearer secret-token")) == .Some("secret-token")
+}
+
+test "auth guard accepts valid token and rejects missing or invalid tokens" {
+    let user = Principal { subject: "alice", role: "admin" }
+    provide { AuthVerifier.Static("good-token", user) } {
+        let got = authenticate(.Some("Bearer good-token"))?
+        assert got.subject == "alice"
+        assert got.role == "admin"
+
+        let .Err(missing) = try authenticate(.None) else { assert false; return }
+        let missing_prob = http.Problem.into_problem(move missing)
+        assert missing_prob.status == .Some(401)
+
+        let .Err(bad) = try authenticate(.Some("Bearer wrong")) else { assert false; return }
+        let bad_prob = http.Problem.into_problem(move bad)
+        assert bad_prob.status == .Some(401)
+    }
+}
+
+test "property: validator always rejects out-of-range limit" (seed: u64, mut t: std.Tape) {
+    let limit = t.pick(200).to_i64() + 101
+    let v = Validator.new()
+    v.require_range_i64("limit", limit, 1, 100)
+    assert !v.is_ok()
+    assert v.error_count() == 1
+}
+
+test "property: validator accepts in-range limit" (seed: u64, mut t: std.Tape) {
+    let limit = t.pick(100).to_i64() + 1
+    let v = Validator.new()
+    v.require_range_i64("limit", limit, 1, 100)
+    assert v.is_ok()
+    assert v.error_count() == 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct GuardState {
+    has_valid_token: bool
+    rejected: bool
+    executed: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum GuardAction {
+    ProvideValidToken
+    Reject
+    ExecuteHandler
+}
+
+@derive(Copy)
+struct GuardModel {}
+
+impl verify.Model<GuardState, GuardAction> for GuardModel {
+    fn init(m: GuardModel, mut out: Vec<GuardState>) {
+        out.push(GuardState { has_valid_token: false, rejected: false, executed: false })
+    }
+
+    fn actions(m: GuardModel, s: GuardState, mut out: Vec<GuardAction>) {
+        out.push(.ProvideValidToken)
+        out.push(.Reject)
+        out.push(.ExecuteHandler)
+    }
+
+    fn step(m: GuardModel, s: GuardState, a: GuardAction) -> Option<GuardState> {
+        match a {
+            .ProvideValidToken => {
+                if s.executed || s.rejected {
+                    .None
+                } else {
+                    .Some(GuardState { has_valid_token: true, rejected: false, executed: false })
+                }
+            }
+            .Reject => {
+                if s.executed || s.rejected || s.has_valid_token {
+                    .None
+                } else {
+                    .Some(GuardState { has_valid_token: false, rejected: true, executed: false })
+                }
+            }
+            .ExecuteHandler => {
+                if !s.has_valid_token || s.rejected || s.executed {
+                    .None
+                } else {
+                    .Some(GuardState { has_valid_token: true, rejected: false, executed: true })
+                }
+            }
+        }
+    }
+
+    fn check(m: GuardModel, s: GuardState, mut broken: Vec<verify.FailureId>) {
+        if s.executed && !s.has_valid_token {
+            broken.push(verify.FailureId.invariant("guard", .Custom("executed_without_token")))
+        }
+    }
+}
+
+test "model: guarded handler never executes without valid token" {
+    let sp = verify.spec<GuardModel, GuardState, GuardAction>(GuardModel {})
+    let _ = sp.explore(.{})
+}

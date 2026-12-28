@@ -1,0 +1,78 @@
+test "crud_sqlite lifecycle with Memory db and AuthUser" {
+    let user = Principal { subject: "bob", role: "editor" }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("tok-1", user) } {
+        init_schema()?
+
+        // Auth guard success
+        let principal = authenticate(.Some("Bearer tok-1"))?
+        provide { AuthUser.Static(principal) } {
+            let created = create_item(CreateItemInput {
+                slug: "widget",
+                name: "Widget",
+                price_cents: 1200,
+            })?
+            assert created.slug == "widget"
+            assert created.price_cents == 1200
+
+            let fetched = get_item_by_slug("widget")?
+            assert fetched.name == "Widget"
+            assert fetched.price_cents == 1200
+
+            // Conflict on duplicate slug -> 409 ProblemDetails
+            let dup_err = try {
+                let _ = create_item(CreateItemInput {
+                    slug: "widget",
+                    name: "Duplicate",
+                    price_cents: 500,
+                })?
+                ItemError.NotFound
+            } catch {
+                ItemError.DuplicateSlug => ItemError.DuplicateSlug,
+                ItemError.NotFound => ItemError.NotFound,
+                e => fail e,
+            }
+            assert dup_err == .DuplicateSlug
+            let dup_prob = http.Problem.into_problem(move dup_err)
+            assert dup_prob.status == .Some(409)
+
+            // Delete existing item
+            delete_item_by_slug("widget")?
+        }
+
+        // Missing item -> 404 ProblemDetails
+        let miss_err = try {
+            let _ = get_item_by_slug("widget")?
+            ItemError.DuplicateSlug
+        } catch {
+            ItemError.NotFound => ItemError.NotFound,
+            ItemError.DuplicateSlug => ItemError.DuplicateSlug,
+            e => fail e,
+        }
+        assert miss_err == .NotFound
+        let miss_prob = http.Problem.into_problem(move miss_err)
+        assert miss_prob.status == .Some(404)
+    }
+}
+
+test "crud_sqlite validation accumulates multiple errors" {
+    let bad = CreateItemInput {
+        slug: "",
+        name: "   ",
+        price_cents: -10,
+    }
+    let v = validate_create_item(bad)
+    assert !v.is_ok()
+    assert v.error_count() == 4
+    let prob = (move v).into_problem("/v1/items")
+    assert prob.status == 422
+    assert prob.errors.len() == 4
+}
+
+test "crud_sqlite auth rejection returns 401 problem" {
+    let user = Principal { subject: "bob", role: "editor" }
+    provide { AuthVerifier.Static("tok-1", user) } {
+        let .Err(err) = try authenticate(.Some("Bearer wrong")) else { assert false; return }
+        let prob = http.Problem.into_problem(move err)
+        assert prob.status == .Some(401)
+    }
+}

@@ -1,0 +1,124 @@
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub id: i64
+    pub slug: str
+    pub name: str
+    pub price_cents: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateItemInput {
+    pub slug: str
+    pub name: str
+    pub price_cents: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ItemError {
+    NotFound
+    DuplicateSlug
+}
+
+impl http.Problem for ItemError {
+    fn into_problem(move value: ItemError) -> http.ProblemDetails {
+        match value {
+            .NotFound => http.ProblemDetails {
+                kind: "https://httpstatuses.io/404",
+                title: "Not Found",
+                status: .Some(404),
+                detail: "item not found",
+                instance: "",
+            },
+            .DuplicateSlug => http.ProblemDetails {
+                kind: "https://httpstatuses.io/409",
+                title: "Conflict",
+                status: .Some(409),
+                detail: "an item with this slug already exists",
+                instance: "",
+            },
+        }
+    }
+}
+
+pub fn validate_create_item(input: CreateItemInput) -> Validator {
+    let v = Validator.new()
+    v.require_non_empty("slug", input.slug)
+    v.require_len("slug", input.slug, 2, 64)
+    v.require_non_empty("name", input.name)
+    v.require_range_i64("price_cents", input.price_cents, 0, 1_000_000_000)
+    v
+}
+
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, price_cents INTEGER NOT NULL);")?
+}
+
+pub fn create_item(input: CreateItemInput) -> Item needs { sql.Db, AuthUser } fails { sql.Error, ItemError } {
+    let _caller = AuthUser.principal()
+    let existing = sql.Db.run(
+        .Auto,
+        .Query,
+        "SELECT id FROM items WHERE slug = ?",
+        [.Text(input.slug.clone())],
+        0
+    )?
+    let existing_count = match existing {
+        .Rows { rows } => rows.len(),
+        .Exec { .. } => 0,
+    }
+    if existing_count > 0 {
+        fail .DuplicateSlug
+    }
+    let _ = sql.Db.run(
+        .Auto,
+        .Exec,
+        "INSERT INTO items (slug, name, price_cents) VALUES (?, ?, ?)",
+        [.Text(input.slug.clone()), .Text(input.name.clone()), .Int(input.price_cents)],
+        0
+    )?
+    get_item_by_slug(input.slug)?
+}
+
+pub fn get_item_by_slug(slug: str) -> Item needs { sql.Db } fails { sql.Error, ItemError } {
+    let out = sql.Db.run(
+        .Auto,
+        .Query,
+        "SELECT id, slug, name, price_cents FROM items WHERE slug = ?",
+        [.Text(slug.clone())],
+        0
+    )?
+    let rows = match out {
+        .Rows { rows } => rows,
+        .Exec { .. } => fail ItemError.NotFound,
+    }
+    if rows.len() == 0 {
+        fail ItemError.NotFound
+    }
+    let row = rows.items[0]
+    let id = match row.vals[0] { .Int(n) => n, _ => 0 }
+    let s = match row.vals[1] { .Text(t) => t.clone(), _ => "" }
+    let name = match row.vals[2] { .Text(t) => t.clone(), _ => "" }
+    let price = match row.vals[3] { .Int(n) => n, _ => 0 }
+    Item { id: id, slug: s, name: name, price_cents: price }
+}
+
+pub fn delete_item_by_slug(slug: str) -> () needs { sql.Db, AuthUser } fails { sql.Error, ItemError } {
+    let _caller = AuthUser.principal()
+    let out = sql.Db.run(
+        .Auto,
+        .Exec,
+        "DELETE FROM items WHERE slug = ?",
+        [.Text(slug.clone())],
+        0
+    )?
+    let changes = match out {
+        .Exec { changes } => changes,
+        .Rows { .. } => 0,
+    }
+    if changes == 0 {
+        fail ItemError.NotFound
+    }
+}
+
+pub fn main() {
+}

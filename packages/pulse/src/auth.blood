@@ -1,0 +1,81 @@
+/// Authenticated identity provided to guarded endpoints via `needs { AuthUser }`.
+@derive(Eq, Show, std.Json)
+pub struct Principal {
+    pub subject: str
+    pub role: str
+}
+
+/// Request-scoped effect required by protected handlers.
+pub service AuthUser {
+    fn principal() -> Principal
+}
+
+/// Token verifier effect used by auth guards.
+pub service AuthVerifier {
+    fn verify(token: str) -> Option<Principal>
+}
+
+/// Failure returned when an auth guard rejects a request.
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    MissingToken
+    InvalidToken
+}
+
+impl http.Problem for AuthError {
+    fn into_problem(move value: AuthError) -> http.ProblemDetails {
+        let base = http.ProblemDetails.from_status(401)
+        let detail = match value {
+            .MissingToken => "missing bearer authorization token",
+            .InvalidToken => "invalid bearer authorization token",
+        }
+        http.ProblemDetails {
+            kind: "https://httpstatuses.io/401",
+            title: "Unauthorized",
+            status: base.status,
+            detail: detail,
+            instance: "",
+        }
+    }
+}
+
+/// Extracts the token from a `"Bearer <token>"` header value.
+pub fn extract_bearer(header: Option<str>) -> Option<str> {
+    let .Some(raw) = header else { return .None }
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("Bearer ") {
+        return .None
+    }
+    let token = trimmed[7..trimmed.len()].trim()
+    if token.is_empty() {
+        return .None
+    }
+    .Some(token)
+}
+
+/// Validates a bearer token via `AuthVerifier` and returns the authenticated `Principal`.
+pub fn authenticate(auth_header: Option<str>) -> Principal needs { AuthVerifier } fails { AuthError } {
+    let .Some(token) = extract_bearer(auth_header) else {
+        fail .MissingToken
+    }
+    let .Some(user) = AuthVerifier.verify(token) else {
+        fail .InvalidToken
+    }
+    user
+}
+
+/// Static `AuthUser` layer for tests and guarded request scopes.
+pub layer AuthUser.Static(p: Principal): AuthUser {
+    fn principal() -> Principal { p.clone() }
+}
+
+/// Static bearer-token verifier layer for tests and simple deployments.
+pub layer AuthVerifier.Static(expected_token: str, principal: Principal): AuthVerifier {
+    fn verify(token: str) -> Option<Principal> {
+        if token == expected_token {
+            .Some(principal.clone())
+        } else {
+            .None
+        }
+    }
+}
