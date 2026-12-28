@@ -17,6 +17,7 @@ pub struct CreateItemInput {
 pub enum ItemError {
     NotFound
     DuplicateSlug
+    InvalidSlug
 }
 
 impl http.Problem for ItemError {
@@ -36,14 +37,47 @@ impl http.Problem for ItemError {
                 detail: "an item with this slug already exists",
                 instance: "",
             },
+            .InvalidSlug => http.ProblemDetails {
+                kind: "https://httpstatuses.io/400",
+                title: "Bad Request",
+                status: .Some(400),
+                detail: "slug must be 2-64 path-safe ASCII characters (a-z, A-Z, 0-9, '-', '_')",
+                instance: "",
+            },
         }
     }
+}
+
+/// Canonical path-safe slug check: 2..=64 ASCII bytes in `[a-zA-Z0-9_-]`.
+/// Rejects `/`, `\`, `.`, `%`, whitespace, and control bytes.
+pub fn is_valid_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n < 2 || n > 64 {
+        return false
+    }
+    for i in 0..n {
+        let b = slug.byte(i)
+        let is_lower = b >= 'a' && b <= 'z'
+        let is_upper = b >= 'A' && b <= 'Z'
+        let is_digit = b >= '0' && b <= '9'
+        let is_dash = b == '-' || b == '_'
+        if !is_lower && !is_upper && !is_digit && !is_dash {
+            return false
+        }
+    }
+    true
 }
 
 pub fn validate_create_item(input: CreateItemInput) -> Validator {
     let v = Validator.new()
     v.require_non_empty("slug", input.slug)
     v.require_len("slug", input.slug, 2, 64)
+    v.check(
+        is_valid_slug(input.slug),
+        "slug",
+        "pattern",
+        "slug must contain only a-z, A-Z, 0-9, '-', or '_'"
+    )
     v.require_non_empty("name", input.name)
     v.require_range_i64("price_cents", input.price_cents, 0, 1_000_000_000)
     v
@@ -53,33 +87,83 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     sql.Db.exec_script("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, price_cents INTEGER NOT NULL);")?
 }
 
+fn db_problem_response(err: sql.Error) -> http.Response {
+    match err {
+        .UniqueViolation => http.Response.problem(ItemError.DuplicateSlug),
+        .NotFound => http.Response.problem(ItemError.NotFound),
+        .Connection => http.Response.status_problem(500),
+        .Busy => http.Response.status_problem(503),
+        .Timeout => http.Response.status_problem(504),
+        .ForeignKeyViolation => http.Response.status_problem(409),
+        .Constraint => http.Response.status_problem(409),
+        .Syntax { .. } => http.Response.status_problem(500),
+        .Decode => http.Response.status_problem(500),
+        .Transaction => http.Response.status_problem(500),
+        .MigrationMismatch { .. } => http.Response.status_problem(500),
+        .Usage => http.Response.status_problem(500),
+        .Internal => http.Response.status_problem(500),
+    }
+}
+
+fn decode_item_row(row: sql.Record) -> Item fails { sql.Error } {
+    if row.vals.len() < 4 {
+        fail sql.Error.Decode
+    }
+    let id = match row.vals[0] { .Int(n) => n, _ => fail sql.Error.Decode }
+    let s = match row.vals[1] { .Text(t) => t.clone(), _ => fail sql.Error.Decode }
+    let name = match row.vals[2] { .Text(t) => t.clone(), _ => fail sql.Error.Decode }
+    let price = match row.vals[3] { .Int(n) => n, _ => fail sql.Error.Decode }
+    Item { id: id, slug: s, name: name, price_cents: price }
+}
+
 pub fn create_item(input: CreateItemInput) -> Item needs { sql.Db, AuthUser } fails { sql.Error, ItemError } {
     let _caller = AuthUser.principal()
-    let existing = sql.Db.run(
-        .Auto,
-        .Query,
-        "SELECT id FROM items WHERE slug = ?",
-        [.Text(input.slug.clone())],
-        0
-    )?
-    let existing_count = match existing {
-        .Rows { rows } => rows.len(),
-        .Exec { .. } => 0,
+    if !is_valid_slug(input.slug) {
+        fail ItemError.InvalidSlug
     }
-    if existing_count > 0 {
-        fail .DuplicateSlug
+    let tx_id = sql.Db.begin(.Immediate)?
+    let inserted = try {
+        let _ = sql.Db.run(
+            .In(tx_id),
+            .Exec,
+            "INSERT INTO items (slug, name, price_cents) VALUES (?, ?, ?)",
+            [.Text(input.slug.clone()), .Text(input.name.clone()), .Int(input.price_cents)],
+            0
+        )?
+        let out = sql.Db.run(
+            .In(tx_id),
+            .Query,
+            "SELECT id, slug, name, price_cents FROM items WHERE slug = ?",
+            [.Text(input.slug.clone())],
+            0
+        )?
+        let rows = match out {
+            .Rows { rows } => rows,
+            .Exec { .. } => fail sql.Error.Decode,
+        }
+        if rows.len() == 0 {
+            fail sql.Error.Internal
+        }
+        let item = decode_item_row(rows.items[0])?
+        sql.Db.commit(tx_id)?
+        item
+    } catch {
+        sql.Error.UniqueViolation => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail ItemError.DuplicateSlug
+        }
+        e => {
+            sql.Db.rollback(tx_id) ?? ()
+            fail e
+        }
     }
-    let _ = sql.Db.run(
-        .Auto,
-        .Exec,
-        "INSERT INTO items (slug, name, price_cents) VALUES (?, ?, ?)",
-        [.Text(input.slug.clone()), .Text(input.name.clone()), .Int(input.price_cents)],
-        0
-    )?
-    get_item_by_slug(input.slug)?
+    inserted
 }
 
 pub fn get_item_by_slug(slug: str) -> Item needs { sql.Db } fails { sql.Error, ItemError } {
+    if !is_valid_slug(slug) {
+        fail ItemError.InvalidSlug
+    }
     let out = sql.Db.run(
         .Auto,
         .Query,
@@ -89,21 +173,19 @@ pub fn get_item_by_slug(slug: str) -> Item needs { sql.Db } fails { sql.Error, I
     )?
     let rows = match out {
         .Rows { rows } => rows,
-        .Exec { .. } => fail ItemError.NotFound,
+        .Exec { .. } => fail sql.Error.Decode,
     }
     if rows.len() == 0 {
         fail ItemError.NotFound
     }
-    let row = rows.items[0]
-    let id = match row.vals[0] { .Int(n) => n, _ => 0 }
-    let s = match row.vals[1] { .Text(t) => t.clone(), _ => "" }
-    let name = match row.vals[2] { .Text(t) => t.clone(), _ => "" }
-    let price = match row.vals[3] { .Int(n) => n, _ => 0 }
-    Item { id: id, slug: s, name: name, price_cents: price }
+    decode_item_row(rows.items[0])?
 }
 
 pub fn delete_item_by_slug(slug: str) -> () needs { sql.Db, AuthUser } fails { sql.Error, ItemError } {
     let _caller = AuthUser.principal()
+    if !is_valid_slug(slug) {
+        fail ItemError.InvalidSlug
+    }
     let out = sql.Db.run(
         .Auto,
         .Exec,
@@ -113,7 +195,7 @@ pub fn delete_item_by_slug(slug: str) -> () needs { sql.Db, AuthUser } fails { s
     )?
     let changes = match out {
         .Exec { changes } => changes,
-        .Rows { .. } => 0,
+        .Rows { .. } => fail sql.Error.Decode,
     }
     if changes == 0 {
         fail ItemError.NotFound
@@ -121,18 +203,19 @@ pub fn delete_item_by_slug(slug: str) -> () needs { sql.Db, AuthUser } fails { s
 }
 
 fn handle_create(req: http.Request) -> http.Response needs { sql.Db, AuthVerifier } {
-    let auth = try authenticate(req.header("authorization"))
+    let auth = try authenticate_token(req.bearer())
     let .Ok(principal) = auth else {
         let .Err(err) = auth else { return http.Response.status_problem(401) }
         return http.Response.problem(move err)
     }
     let decoded = try req.json<CreateItemInput>()
     let .Ok(input) = decoded else {
-        return http.Response.status_problem(400)
+        let .Err(answered) = decoded else { return http.Response.status_problem(400) }
+        return answered.answer
     }
     let v = validate_create_item(input)
-    if !v.is_ok() {
-        return (move v).into_response("/v1/items")
+    if (move v).into_error_response("/v1/items") is .Some(resp) {
+        return resp
     }
     provide { AuthUser.Static(principal) } {
         try {
@@ -141,7 +224,8 @@ fn handle_create(req: http.Request) -> http.Response needs { sql.Db, AuthVerifie
         } catch {
             ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
             ItemError.NotFound => http.Response.problem(ItemError.NotFound),
-            _ => http.Response.status_problem(500),
+            ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
+            e => db_problem_response(e),
         }
     }
 }
@@ -156,12 +240,13 @@ fn handle_get(req: http.Request) -> http.Response needs { sql.Db } {
     } catch {
         ItemError.NotFound => http.Response.problem(ItemError.NotFound),
         ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
-        _ => http.Response.status_problem(500),
+        ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
+        e => db_problem_response(e),
     }
 }
 
 fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, AuthVerifier } {
-    let auth = try authenticate(req.header("authorization"))
+    let auth = try authenticate_token(req.bearer())
     let .Ok(principal) = auth else {
         let .Err(err) = auth else { return http.Response.status_problem(401) }
         return http.Response.problem(move err)
@@ -176,7 +261,8 @@ fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, AuthVerifie
         } catch {
             ItemError.NotFound => http.Response.problem(ItemError.NotFound),
             ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
-            _ => http.Response.status_problem(500),
+            ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
+            e => db_problem_response(e),
         }
     }
 }
@@ -189,6 +275,9 @@ pub layer ItemsApp: http.App needs { sql.Db, AuthVerifier } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(unmatched) {
+            return unmatched
+        }
         match req.route_id() {
             1 => handle_create(req),
             2 => handle_get(req),
@@ -198,7 +287,7 @@ pub layer ItemsApp: http.App needs { sql.Db, AuthVerifier } {
     }
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.sys.Stdio } fails { sql.Error, http.ClientError } {
     let user = Principal { subject: "demo", role: "admin" }
     try {
         provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("demo-token", user), ItemsApp, http.Call.Loopback } {
@@ -208,6 +297,7 @@ pub fn main() -> u8 {
             if resp.status == 404 { 0 } else { 1 }
         }
     } catch {
-        _ => 1,
+        sql.Error.Internal => { std.sys.Stdio.eprintln("crud_sqlite: internal db error"); 1 },
+        e => { std.sys.Stdio.eprintln("crud_sqlite: startup failed"); fail e },
     }
 }

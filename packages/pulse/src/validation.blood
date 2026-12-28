@@ -7,13 +7,14 @@ pub struct FieldError {
 }
 
 /// RFC 9457 Problem Details payload extended with accumulated `errors`.
+/// Uses `@std.Json(rename: "type")` to match `http.ProblemDetails` wire format.
 @derive(Eq, Show, std.Json)
 pub struct ValidationProblem {
-    pub kind: str
-    pub title: str
+    @std.Json(rename: "type", omit_empty: true) pub kind: str
+    @std.Json(omit_empty: true) pub title: str
     pub status: u16
-    pub detail: str
-    pub instance: str
+    @std.Json(omit_empty: true) pub detail: str
+    @std.Json(omit_empty: true) pub instance: str
     pub errors: Vec<FieldError>
 }
 
@@ -69,6 +70,7 @@ pub fn Validator.require_non_empty(mut v: Validator, field: str, value: str) {
     v.check(!trimmed.is_empty(), field, "required", "must not be empty")
 }
 
+/// Checks UTF-8 byte length (`value.len()`) is within `[min, max]`.
 pub fn Validator.require_len(
     mut v: Validator,
     field: str,
@@ -81,7 +83,7 @@ pub fn Validator.require_len(
         len >= min && len <= max,
         field,
         "length",
-        "length must be between $min and $max"
+        "length in bytes must be between $min and $max"
     )
 }
 
@@ -120,7 +122,11 @@ pub fn Validator.into_problem(move v: Validator, instance: str) -> ValidationPro
     }
 }
 
-pub fn Validator.into_response(move v: Validator, instance: str) -> http.Response {
+/// Returns `.None` when the validator has no errors, or `.Some(422 ProblemDetails)` when invalid.
+pub fn Validator.into_error_response(move v: Validator, instance: str) -> Option<http.Response> {
+    if v.is_ok() {
+        return .None
+    }
     let problem = v.into_problem(instance)
-    http.Response.problem_json(422, problem)
+    .Some(http.Response.problem_json(422, problem))
 }

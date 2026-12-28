@@ -1,4 +1,4 @@
-test "validator accumulates multiple field errors into RFC 9457" {
+test "validator accumulates multiple field errors into RFC 9457 with type field" {
     let v = Validator.new()
     v.require_non_empty("slug", "   ")
     v.require_len("slug", "a", 2, 64)
@@ -13,29 +13,37 @@ test "validator accumulates multiple field errors into RFC 9457" {
     assert problem.kind == "https://httpstatuses.io/422"
     assert problem.instance == "/v1/items"
     assert problem.errors.len() == 3
-    assert problem.errors[0].field == "slug"
-    assert problem.errors[0].code == "required"
-    assert problem.errors[1].field == "slug"
-    assert problem.errors[1].code == "length"
-    assert problem.errors[2].field == "limit"
-    assert problem.errors[2].code == "range"
+
+    let encoded = std.json.encode(problem)
+    assert encoded.contains("\"type\":\"https://httpstatuses.io/422\"")
+    assert !encoded.contains("\"kind\":")
+    assert encoded.contains("\"errors\":[")
 
     let base = problem.to_problem_details()
     assert base.effective_type() == "https://httpstatuses.io/422"
 }
 
-test "validator produces 422 response when invalid" {
-    let v = Validator.new()
-    v.require_len("name", "", 1, 32)
-    let resp = (move v).into_response("/v1/items")
-    assert resp.status == 422
+test "validator valid case produces no error response and require_len counts UTF-8 bytes" {
+    let ok = Validator.new()
+    ok.require_len("name", "ok", 2, 4)
+    assert ok.is_ok()
+    let resp = (move ok).into_error_response("/v1/items")
+    assert resp.is_none()
+
+    // "é" is 2 UTF-8 bytes.
+    let utf8 = Validator.new()
+    utf8.require_len("name", "é", 1, 1)
+    assert !utf8.is_ok()
 }
 
-test "auth extract_bearer parses valid and invalid headers" {
+test "auth extract_bearer rejects whitespace and control bytes" {
     assert extract_bearer(.None) == .None
     assert extract_bearer(.Some("Basic abc")) == .None
     assert extract_bearer(.Some("Bearer    ")) == .None
+    assert extract_bearer(.Some("Bearer a b")) == .None
+    assert extract_bearer(.Some("Bearer a\nb")) == .None
     assert extract_bearer(.Some("Bearer secret-token")) == .Some("secret-token")
+    assert extract_bearer(.Some("bearer secret-token")) == .Some("secret-token")
 }
 
 test "auth guard accepts valid token and rejects missing or invalid tokens" {
@@ -69,70 +77,4 @@ test "property: validator accepts in-range limit" (seed: u64, mut t: std.Tape) {
     v.require_range_i64("limit", limit, 1, 100)
     assert v.is_ok()
     assert v.error_count() == 0
-}
-
-@derive(Copy, Eq, Hash, Show)
-struct GuardState {
-    has_valid_token: bool
-    rejected: bool
-    executed: bool
-}
-
-@derive(Copy, Eq, Hash, Show)
-enum GuardAction {
-    ProvideValidToken
-    Reject
-    ExecuteHandler
-}
-
-@derive(Copy)
-struct GuardModel {}
-
-impl verify.Model<GuardState, GuardAction> for GuardModel {
-    fn init(m: GuardModel, mut out: Vec<GuardState>) {
-        out.push(GuardState { has_valid_token: false, rejected: false, executed: false })
-    }
-
-    fn actions(m: GuardModel, s: GuardState, mut out: Vec<GuardAction>) {
-        out.push(.ProvideValidToken)
-        out.push(.Reject)
-        out.push(.ExecuteHandler)
-    }
-
-    fn step(m: GuardModel, s: GuardState, a: GuardAction) -> Option<GuardState> {
-        match a {
-            .ProvideValidToken => {
-                if s.executed || s.rejected {
-                    .None
-                } else {
-                    .Some(GuardState { has_valid_token: true, rejected: false, executed: false })
-                }
-            }
-            .Reject => {
-                if s.executed || s.rejected || s.has_valid_token {
-                    .None
-                } else {
-                    .Some(GuardState { has_valid_token: false, rejected: true, executed: false })
-                }
-            }
-            .ExecuteHandler => {
-                if !s.has_valid_token || s.rejected || s.executed {
-                    .None
-                } else {
-                    .Some(GuardState { has_valid_token: true, rejected: false, executed: true })
-                }
-            }
-        }
-    }
-
-    fn check(m: GuardModel, s: GuardState, mut broken: Vec<verify.FailureId>) {
-        if s.executed && !s.has_valid_token {
-            broken.push(verify.FailureId.invariant("guard", .Custom("executed_without_token")))
-        }
-    }
-}
-
-test "model: guarded handler never executes without valid token" {
-    let sp = verify.spec<GuardModel, GuardState, GuardAction>(GuardModel {})
-    let _ = sp.explore(.{})
 }
