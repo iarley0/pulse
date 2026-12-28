@@ -1,6 +1,6 @@
 Package {
     name: "crud_sqlite"
-    entry: "crud_sqlite.main"
+    entry: "main"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "pulse", source: .Path { path: "../../packages/pulse" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

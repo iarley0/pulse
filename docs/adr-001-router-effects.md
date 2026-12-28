@@ -1,4 +1,4 @@
-# ADR-001: Router Effects and Building on `pkg/http`
+# ADR-001: Router Effects and Building on `pkg/http` (`RouterBuilder` / `http.App`)
 
 - **Status:** Accepted
 - **Date:** 2026-12-28
@@ -29,14 +29,15 @@ error: 1 definition(s) refused
 ## Decision
 
 1. **Build directly on `anomalyco/blood` `pkg/http`** instead of reimplementing `ax_router`/radix, `ax_server`, or existing HTTP middleware.
-2. **Use compile-time route tables (`@derive(http.Api)` / `http.ApiTable`)** for dispatch. Each endpoint preserves its static `needs { ... }` row, so guards like `needs { AuthUser }` are enforced by the compiler without runtime closure erasure.
+2. **Use `http.RouterBuilder` / `http.App` directly** (rather than `@derive(http.Api)` macro generation) for `examples/crud_sqlite`. `ItemsApp` registers routes explicitly via `b.add(...)`, checks `http.unmatched_response(req)` for `405` + `Allow`, preserves `http.Answered.answer` on malformed JSON, and returns custom RFC 9457 `ValidationProblem` payloads (`application/problem+json` with `"type"` and `"errors"`) that `@derive(http.Api)` cannot express cleanly.
 3. **Scope Pulse to the missing Axum-inspired ergonomics** on top of `pkg/http`:
-   - Accumulating refinement/field validation into RFC 9457 (`application/problem+json`) responses extending `http.ProblemDetails`.
-   - Service-based auth guard (`service` / `needs` / `provide`) composing cleanly with `pkg/http`.
-   - Reference `sql.sqlite` CRUD example using `sql.sqlite.Memory` for deterministic zero-socket tests via `http.Call.Loopback`, `std.sys.Clock.Fixed`, `std.Tape`, and `verify.spec`.
+   - Accumulating field validation into RFC 9457 (`application/problem+json`) responses extending `http.ProblemDetails`.
+   - Service-based auth guard (`service` / `needs` / `provide`) using `std.crypto.ct_eq` and syntax checks rejecting whitespace/control bytes.
+   - Reference `sql.sqlite` CRUD example using `sql.sqlite.Memory`, immediate write transactions, strict row decoding, and deterministic zero-socket tests via `http.Call.Loopback`, `std.sys.Clock.Fixed`, and `std.Tape`.
 
 ## Consequences
 
 - Zero duplicate router, server, or middleware code.
 - Zero `allow_ffi` and zero `std.Unsafe`.
 - Static compile-time guarantees for `needs { AuthUser }` and effect wiring.
+- Explicit control over `405`/`Allow`, `http.Answered`, and RFC 9457 `ValidationProblem` serialization.

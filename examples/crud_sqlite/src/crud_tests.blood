@@ -7,12 +7,16 @@ test "http loopback end-to-end CRUD, 401, 405, 422 RFC 9457, 409, and 404" {
         let wrong_method_req = http.ClientRequest.put("http://localhost/v1/items")
         let wrong_method_resp = http.Call.execute(wrong_method_req)?
         assert wrong_method_resp.status == 405
+        assert wrong_method_resp.header("allow").is_some()
 
-        // 2. Auth rejection -> 401
+        // 2. Auth rejection -> 401 and protected write MUST NOT execute
         let unauth_req = http.ClientRequest.post("http://localhost/v1/items")
-            .with_json(CreateItemInput { slug: "widget", name: "Widget", price_cents: 1200 })
+            .with_json(CreateItemInput { slug: "guarded", name: "Guarded", price_cents: 100 })
         let unauth_resp = http.Call.execute(unauth_req)?
         assert unauth_resp.status == 401
+        let unauth_check_req = http.ClientRequest.get("http://localhost/v1/items/guarded")
+        let unauth_check_resp = http.Call.execute(unauth_check_req)?
+        assert unauth_check_resp.status == 404
 
         // 3. Invalid bearer control byte -> 401
         let bad_auth_req = http.ClientRequest.post("http://localhost/v1/items")
@@ -21,23 +25,26 @@ test "http loopback end-to-end CRUD, 401, 405, 422 RFC 9457, 409, and 404" {
         let bad_auth_resp = http.Call.execute(bad_auth_req)?
         assert bad_auth_resp.status == 401
 
-        // 4. Malformed JSON preserves http.Answered response
+        // 4. Malformed JSON preserves http.Answered response (422 application/problem+json)
         let bad_json_req = http.ClientRequest.post("http://localhost/v1/items")
             .with_bearer("tok-1")?
             .with_header("content-type", "application/json")?
             .with_text_body("{not-json")
         let bad_json_resp = http.Call.execute(bad_json_req)?
-        assert bad_json_resp.status >= 400 && bad_json_resp.status < 500
+        assert bad_json_resp.status == 422
+        assert bad_json_resp.header("content-type") == .Some("application/problem+json")
 
-        // 5. Multiple validation errors accumulated -> 422 RFC 9457 with "type"
+        // 5. Multiple validation errors accumulated -> 422 RFC 9457 with "type", content-type, and "errors"
         let invalid_req = http.ClientRequest.post("http://localhost/v1/items")
             .with_bearer("tok-1")?
             .with_json(CreateItemInput { slug: "", name: "   ", price_cents: -10 })
         let invalid_resp = http.Call.execute(invalid_req)?
         assert invalid_resp.status == 422
+        assert invalid_resp.header("content-type") == .Some("application/problem+json")
         let invalid_body = std.text.from_utf8(invalid_resp.body)?
         assert invalid_body.contains("\"type\":\"https://httpstatuses.io/422\"")
         assert !invalid_body.contains("\"kind\":")
+        assert invalid_body.contains("\"errors\":[")
 
         // 6. Create item -> 201
         let create_req = http.ClientRequest.post("http://localhost/v1/items")
