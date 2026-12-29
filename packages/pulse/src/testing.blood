@@ -97,16 +97,20 @@ pub fn TestResponse.assert_header_contains(r: TestResponse, name: str, needle: s
     std.test.assert_msg(value.contains(needle), "expected $name to contain $needle")
 }
 
+priv fn media_type(ct: str) -> str {
+    let media_part = match try ct.find(";") {
+        .Ok(idx) => ct[0..idx],
+        .Err(_) => ct,
+    }
+    std.text.ascii_lower_str(media_part.trim())
+}
+
 pub fn TestResponse.assert_json<T: std.Json>(r: TestResponse) -> T needs { std.test.Asserts } fails { http.ClientError } {
     let .Some(ct) = r.response.header("content-type") else {
         std.test.fail_msg("missing header: content-type")
         return r.response.json<T>()?
     }
-    let media_part = match try ct.find(";") {
-        .Ok(idx) => ct[0..idx],
-        .Err(_) => ct,
-    }
-    let media = std.text.ascii_lower_str(media_part.trim())
+    let media = media_type(ct)
     std.test.assert_msg(media == "application/json" || media.ends_with("+json"),
         "expected JSON content-type, got $ct")
     r.response.json<T>()?
@@ -115,7 +119,11 @@ pub fn TestResponse.assert_json<T: std.Json>(r: TestResponse) -> T needs { std.t
 pub fn TestResponse.assert_problem(r: TestResponse, expected_status: u16) -> ValidationProblem
     needs { std.test.Asserts } fails { http.ClientError } {
     r.assert_status(expected_status)
-    r.assert_header("content-type", "application/problem+json")
+    match r.response.header("content-type") {
+        .Some(ct) => std.test.assert_msg(media_type(ct) == "application/problem+json",
+            "expected application/problem+json content-type, got $ct"),
+        .None => std.test.fail_msg("missing header: content-type"),
+    }
     if (try r.response.json<ValidationProblem>()) is .Ok(problem) {
         assert problem.status == expected_status
         return problem

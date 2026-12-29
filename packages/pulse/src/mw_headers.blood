@@ -124,10 +124,27 @@ priv fn encoding(header: str) -> str {
     ""
 }
 
+priv fn is_incompressible_media_type(content_type: str) -> bool {
+    let media_part = match try content_type.find(";") {
+        .Ok(idx) => content_type[0..idx],
+        .Err(_) => content_type,
+    }
+    let media = std.text.ascii_lower_str(media_part.trim())
+    media.starts_with("image/")
+        || media.starts_with("video/")
+        || media.starts_with("audio/")
+        || media == "application/gzip"
+        || media == "application/zstd"
+        || media == "application/zip"
+        || media == "application/octet-stream"
+        || media == "font/woff2"
+}
+
 pub fn compression(req: http.Request, move response: http.Response, config: Compression = Compression {}) -> http.Response {
     if response.body.len() < config.min_bytes || response.body.is_empty() || response.body is .SizedEmpty
         || response.header("content-encoding").is_some()
-        || response.status < 200 || response.status == 204 || response.status == 206 || response.status == 304 {
+        || response.status < 200 || response.status == 204 || response.status == 206 || response.status == 304
+        || is_incompressible_media_type(response.header("content-type") ?? response.content_type) {
         return response
     }
     for cc in response_header_values(response, "cache-control") {
@@ -138,15 +155,19 @@ pub fn compression(req: http.Request, move response: http.Response, config: Comp
     let combined = std.text.join(accept_lines, ", ")
     let selected = encoding(combined)
     if selected.is_empty() { return response }
+    let original_bytes = response.body.as_bytes()
+    let bytes = if selected == "zstd" {
+        std.compress.zstd.compress(original_bytes)
+    } else {
+        std.compress.gzip.compress(original_bytes)
+    }
+    if bytes.len() >= original_bytes.len() {
+        return response
+    }
     if response.header("etag") is .Some(etag) {
         if !etag.starts_with("W/") {
             response = (move response).with_header("ETag", "W/$etag")
         }
-    }
-    let bytes = if selected == "zstd" {
-        std.compress.zstd.compress(response.body.as_bytes())
-    } else {
-        std.compress.gzip.compress(response.body.as_bytes())
     }
     response.body = .Bytes(bytes)
     (move response).with_header("Content-Encoding", selected)

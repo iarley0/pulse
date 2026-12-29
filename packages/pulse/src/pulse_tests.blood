@@ -164,3 +164,13 @@ test "JSON enforces the media type and preserves the parser answer" {
     assert actual.answer.status == parser.answer.status
     assert actual.answer.body.as_bytes() == parser.answer.body.as_bytes()
 }
+
+test "JSON enforces body size limit and returns 413 problem+json" {
+    let body = "{\"low\":1,\"high\":2}"
+    let req = sample_request("/bounds", body)?
+    let .Err(too_large) = try pulse.extract_valid_json<Bounds>(req, validate_bounds, 4) else { assert false; return }
+    assert too_large.answer.status == 413
+    assert too_large.answer.content_type == "application/problem+json"
+    let ok = pulse.extract_valid_json<Bounds>(req, validate_bounds, body.len())?
+    assert ok.low == 1 && ok.high == 2
+}

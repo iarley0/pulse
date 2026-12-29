@@ -247,6 +247,48 @@ test "compression preserves Vary Origin across multiple lines, weakens strong ET
     assert compression(req, move no_content, Compression { min_bytes: 16 }).header("content-encoding").is_none()
 }
 
+test "compression skips incompressible media types and avoids inflating small-gain payloads" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: local\r\nAccept-Encoding: gzip\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req: raw_req } = http.next_request(rx.view_of(), mut scan, rx.len()) else { assert false; return }
+    let req = http.Request.from_wire(raw_req, move rx)
+
+    // Pre-compressed / binary media types are skipped even when compressible.
+    let img_body = std.text.repeat("A", 2048)
+    let img = http.Response {
+        status: 200,
+        headers: "",
+        body: .Bytes(std.bytes.of_str(img_body)),
+        content_type: "image/png",
+    }
+    let img_out = compression(req, move img, Compression { min_bytes: 16 })
+    assert img_out.header("content-encoding").is_none()
+    assert img_out.body.as_bytes().len() == img_body.len()
+
+    // Incompressible payload that would grow under gzip is returned uncompressed, preserving Vary.
+    let raw_incompressible: Vec<u8> = []
+    let x: u64 = 123456789
+    let i: u64 = 0
+    while i < 64 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        raw_incompressible.push((x & 0xFF).to_u8())
+        i += 1
+    }
+    let resp = http.Response {
+        status: 200,
+        headers: "",
+        body: .Bytes(raw_incompressible),
+        content_type: "text/plain",
+    }
+    let out = compression(req, move resp, Compression { min_bytes: 16 })
+    assert out.header("content-encoding").is_none()
+    assert out.body.as_bytes().len() == 64
+    assert (out.header("vary") ?? "").contains("Accept-Encoding")
+}
+
 test "cors preflight matches method case-sensitively, checks multi-line request headers, and sets Vary" {
     let cfg = http.CorsConfig {
         allow_origins: ["https://example.org"],

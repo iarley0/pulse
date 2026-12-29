@@ -74,3 +74,23 @@ test "test client encodes query and JSON without sockets, forwards headers and p
         hd.assert_status(405)
     }
 }
+
+priv layer ProblemCharsetApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/problem", 1)?
+    }
+    fn handle(mut _req: http.Request) -> http.Response {
+        let resp = http.problem(422, "bad input")
+        resp.content_type = "application/problem+json; charset=utf-8"
+        resp
+    }
+}
+
+test "assert_problem accepts content-type parameters like charset=utf-8" {
+    provide { ProblemCharsetApp } {
+        let client = TestClient {}
+        let r = client.get("/problem").send()?
+        let p = r.assert_problem(422)?
+        assert p.status == 422
+    }
+}

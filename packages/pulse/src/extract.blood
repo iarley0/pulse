@@ -72,7 +72,8 @@ pub fn query_bool(q: std.SecureMap<str, Vec<str>>, key: str, fallback: Option<bo
 }
 
 /// Decode a JSON body and return every validation failure in one RFC 9457 answer.
-pub fn extract_valid_json<T: std.Json>(req: http.Request, validate_fn: T -> Validator) -> T fails { http.Answered } {
+pub fn extract_valid_json<T: std.Json>(req: http.Request, validate_fn: T -> Validator, max_bytes: u64 = 1_048_576) -> T fails { http.Answered } {
+    body_limit(req, max_bytes)?
     require_media_type(req, "application/json")?
     let input = req.json<T>()?
     let v = validate_fn(input)
