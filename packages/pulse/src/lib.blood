@@ -1,2 +1,20 @@
-// Pulse: thin Axum-inspired ergonomics over anomalyco/blood pkg/http.
-// See docs/adr-001-router-effects.md for the compile-time route table decision.
+namespace pulse;
+
+// Blood exports public definitions across all files in the package. New APIs
+// live under pulse, while the original Validator and auth services stay global.
+
+/// Adapt a derived validation plan to the callback accepted by extract_valid_json.
+pub fn validate<T: Validate>(value: T) -> Validator {
+    let v = Validator.new()
+    Validate.validate(value, mut v)
+    v
+}
+
+/// Guard a matched route before parsing its payload or invoking the handler.
+pub fn authorize(req: http.Request) -> Principal needs { AuthVerifier } fails { http.Answered } {
+    try {
+        authenticate(req.header("authorization"))?
+    } catch {
+        e => fail http.Answered { answer: http.Response.problem(move e).with_header("WWW-Authenticate", "Bearer") },
+    }
+}

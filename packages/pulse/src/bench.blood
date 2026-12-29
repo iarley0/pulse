@@ -1,0 +1,78 @@
+namespace pulse;
+
+@derive(std.Json, pulse.Validate)
+priv struct BenchInput {
+    @pulse.Validate(non_empty: true) name: str
+    @pulse.Validate(min: 1, max: 100) count: i64
+}
+
+priv fn measure_validation(mut b: std.perf.Bencher, input: BenchInput) -> u64 {
+    let req = sample_request("/", std.json.encode(input)) ?? return 0
+    let sum: u64 = 0
+    while b.step() {
+        let result = try extract_valid_json<BenchInput>(req) { value => validate(value) }
+        sum += match result {
+            .Ok(value) => value.name.len(),
+            .Err(e) => e.answer.body.len(),
+        }
+    }
+    sum
+}
+
+pub fn bench_valid_json(mut b: std.perf.Bencher) -> u64 {
+    measure_validation(mut b, BenchInput { name: "widget", count: 12 })
+}
+
+pub fn bench_invalid_json_fields(mut b: std.perf.Bencher) -> u64 {
+    measure_validation(mut b, BenchInput { name: "", count: 101 })
+}
+
+pub fn bench_authenticate(mut b: std.perf.Bencher) -> u64 {
+    let principal = Principal { subject: "benchmark", role: "editor" }
+    provide { AuthVerifier.Static("test-token", principal) } {
+        let sum: u64 = 0
+        while b.step() {
+            let user = authenticate(.Some("Bearer test-token")) ?? return 0
+            sum += user.subject.len()
+        }
+        sum
+    }
+}
+
+priv layer BenchRoutes: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/items/{slug}", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        http.Response.ok(req.param(0) ?? "")
+    }
+}
+
+priv layer BenchLog: LogSink {
+    fn emit(_line: str) {}
+}
+
+priv fn measure_dispatch(mut b: std.perf.Bencher) -> u64 needs { http.Call } {
+    let req = http.ClientRequest.get("http://localhost/items/widget")
+    let sum: u64 = 0
+    while b.step() {
+        let response = http.Call.execute(req) ?? return 0
+        sum += response.status.to_u64()
+    }
+    sum
+}
+
+pub fn bench_dispatch_bare(mut b: std.perf.Bencher) -> u64 {
+    provide { BenchRoutes, http.Call.Loopback } { measure_dispatch(mut b) }
+}
+
+priv fn measure_stack(mut b: std.perf.Bencher) -> u64
+    needs { http.App, std.sys.Clock, std.sys.Random, std.tasks.Tasks, LogSink } {
+    provide { Stack(Middleware {}), http.Call.Loopback } { measure_dispatch(mut b) }
+}
+
+pub fn bench_dispatch_stack(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, BenchLog, BenchRoutes } {
+        measure_stack(mut b)
+    }
+}

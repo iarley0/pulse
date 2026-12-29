@@ -1,0 +1,96 @@
+namespace pulse;
+
+test "server maps limits to the HTTP reactor and validates configuration" {
+    let opts = server_options(ServerConfig {
+        port: 0,
+        read_timeout: std.time.seconds(4),
+        write_timeout: std.time.millis(1250),
+        max_body_bytes: 999,
+        shutdown_grace_period: std.time.seconds(2),
+        trusted_proxies: ["127.0.0.1"],
+    })?
+    assert opts.addr == http.LOOPBACK
+    assert opts.config.max_body == 999 && opts.config.idle_ms == 4000
+    assert opts.config.write_ms == 1250 && opts.drain_ms == 2000
+    assert (try server_options(ServerConfig { host: "bad" })).is_err()
+    assert (try server_options(ServerConfig { trusted_proxies: ["*"] })).is_err()
+    assert (try server_options(ServerConfig { read_timeout: std.time.millis(0) })).is_err()
+    assert (try server_options(ServerConfig { shutdown_grace_period: std.time.seconds(-1) })).is_err()
+}
+
+priv layer ShutdownApp: http.App needs { std.sys.Signals.TestControl } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        std.sys.Signals.Test.inject(.Term)
+    }
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.no_content() }
+}
+
+test "ephemeral listener drains and closes its watcher on SIGTERM" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, ShutdownApp } {
+        serve(ServerConfig { port: 0, shutdown_grace_period: std.time.millis(10) })?
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+priv layer TestApp: http.App needs { std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Patch, "/echo", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        try {
+            let params = extract_query_map(req)?
+            let field = query_str(params, "a+b")?
+            let value = req.json<str>()?
+            let token = req.bearer() ?? ""
+            http.Response.json(200, "$field $value $token ${std.sys.Clock.now()}").with_header("X-Result", "ok")
+        } catch {
+            e => e.answer,
+        }
+    }
+}
+
+test "test client encodes query and JSON without sockets, forwards headers and preserves problems" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, TestApp } {
+        let client = TestClient {}
+        let r = client.patch("/echo").query("a+b", "a & b").query("extra", "?").bearer("tok")?.json("val").send()?
+        r.assert_status(200)
+        r.assert_header("X-Result", "ok")
+        assert r.assert_json<str>()? == "a & b val tok 0"
+        let wrong = client.put("/echo").send()?
+        wrong.assert_status(405)
+        wrong.assert_header_contains("Allow", "PATCH")
+        let malformed = client.patch("/echo").query("a+b", "x").raw_body("application/json", [123])?.send()?
+        let p = malformed.assert_problem(422)?
+        assert p.errors.is_empty()
+        assert (try client.get("/").header("bad", "a\r\nb")).is_err()
+        let no_slash = client.patch("echo").query("a+b", "k").json("v").added_header("X-Multi", "1")?.added_header("X-Multi", "2")?.send()?
+        no_slash.assert_status(200)
+        assert no_slash.assert_json<str>()? == "k v  0"
+        let opts = client.options("/echo").send()?
+        opts.assert_status(405)
+        let hd = client.head("/echo").send()?
+        hd.assert_status(405)
+    }
+}
+
+priv layer ProblemCharsetApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/problem", 1)?
+    }
+    fn handle(mut _req: http.Request) -> http.Response {
+        let resp = http.problem(422, "bad input")
+        resp.content_type = "application/problem+json; charset=utf-8"
+        resp
+    }
+}
+
+test "assert_problem accepts content-type parameters like charset=utf-8" {
+    provide { ProblemCharsetApp } {
+        let client = TestClient {}
+        let r = client.get("/problem").send()?
+        let p = r.assert_problem(422)?
+        assert p.status == 422
+    }
+}

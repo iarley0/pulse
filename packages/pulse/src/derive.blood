@@ -1,0 +1,79 @@
+namespace pulse;
+
+@derive(Copy)
+pub struct Validate.Attrs {
+    pub non_empty: bool = false
+    pub min: i64 = std.i64.MIN
+    pub max: i64 = std.i64.MAX
+}
+
+@deriver(derive_validate, attrs: Validate.Attrs, uses: [Validator.require_non_empty, Validator.require_range_i64])
+pub trait Validate {
+    fn validate(value: Self, mut v: Validator)
+}
+
+pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "Validate requires a non-linear struct" }
+    }
+    let required = std.meta.declared_use(s, "Validator.require_non_empty")?
+    let range = std.meta.declared_use(s, "Validator.require_range_i64")?
+    let b = std.meta.builder(s)
+    let input = std.meta.param(mut b, 0)
+    let v = std.meta.inout_arg(std.meta.param(mut b, 1))
+    let checks: Vec<std.meta.Expr> = []
+    for f in fields {
+        let name = std.meta.read_arg(std.meta.str_lit(mut b, f.name))
+        let value = std.meta.read_arg(std.meta.field_expr(mut b, input, f.name))
+        if std.meta.attr_bool(f.attrs, "non_empty")? {
+            checks.push(std.meta.fn_call(mut b, required, [v, name, value]))
+        }
+        if std.meta.has_attr(f.attrs, "min")? || std.meta.has_attr(f.attrs, "max")? {
+            let lo = std.meta.attr_int(f.attrs, "min", std.i64.MIN)?
+            let hi = std.meta.attr_int(f.attrs, "max", std.i64.MAX)?
+            if lo > hi {
+                fail std.meta.Refused { field: f.name.clone(), reason: "min exceeds max" }
+            }
+            let min_arg = std.meta.read_arg(std.meta.push_expr(mut b, .LitI64(lo)))
+            let max_arg = std.meta.read_arg(std.meta.push_expr(mut b, .LitI64(hi)))
+            checks.push(std.meta.fn_call(mut b, range, [v, name, value, min_arg, max_arg]))
+        }
+    }
+    let body = std.meta.block_stmts(mut b, checks)
+    std.meta.emit_one(b, "validate", .Default, body)
+}
+
+@derive(Copy)
+pub struct HttpProblem.Attrs {
+    pub status: i64 = 0
+}
+
+@deriver(derive_problem, attrs: HttpProblem.Attrs, outputs: ["impl http.Problem for {T}"], uses: [http.Problem, http.ProblemDetails.from_status])
+pub trait HttpProblem {}
+
+pub fn derive_problem(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "Problem requires a non-linear enum" }
+    }
+    let problem = std.meta.declared_use(s, "http.Problem")?
+    let from_status = std.meta.declared_use(s, "http.ProblemDetails.from_status")?
+    let b = std.meta.builder(s)
+    let arms: Vec<std.meta.MatchArm> = []
+    for variant in variants {
+        let status = std.meta.attr_int(variant.attrs, "status", 0)?
+        if status < 400 || status > 599 {
+            fail std.meta.Refused { field: variant.name.clone(), reason: "expected an HTTP error status (400..599)" }
+        }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, variant.name, "field", variant.fields)
+        let code = std.meta.uint_lit(mut b, status.to_u64())
+        let result = std.meta.fn_call(mut b, from_status, [std.meta.read_arg(code)])
+        arms.push(std.meta.arm(mut b, pat, result))
+    }
+    let value = std.meta.param(mut b, 0)
+    let body = std.meta.match_expr(mut b, value, arms)
+    let ty = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [.Impl {
+        trait_def: problem, self_type: ty,
+        fns: [std.meta.ImplFn { name: "into_problem", overflow: .Default, body: body }],
+    }])
+}

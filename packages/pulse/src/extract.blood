@@ -1,0 +1,85 @@
+namespace pulse;
+
+priv fn rejected(status: u16, detail: str) -> http.Answered {
+    http.Answered { answer: http.problem(status, detail) }
+}
+
+pub fn extract_header(req: http.Request, name: str) -> str fails { http.Answered } {
+    let .Some(value) = req.header(name) else { fail rejected(400, "Missing header: $name") }
+    value
+}
+
+priv fn require_media_type(req: http.Request, expected: str) fails { http.Answered } {
+    let raw = req.header("content-type") ?? ""
+    let end = raw.find(";") ?? raw.len()
+    if !std.text.eq_ignore_ascii_case(raw[0..end].trim(), expected) {
+        fail rejected(415, "Expected $expected")
+    }
+}
+
+priv fn decode_pairs(raw: [u8]) -> std.SecureMap<str, Vec<str>> needs { std.sys.Random } fails { http.Answered } {
+    let text = std.text.from_utf8_slice(raw) ?? fail rejected(400, "Invalid UTF-8")
+    let pairs = http.parse_query_pairs(text) ?? fail rejected(400, "Invalid form encoding")
+    let values: std.SecureMap<str, Vec<str>> = std.SecureMap.new() ?? fail rejected(500, "Randomness unavailable")
+    for pair in pairs {
+        let (name, value) = pair
+        let index = values.ensure_str(name, [])
+        values.push_at(index, value.clone())
+    }
+    values
+}
+
+pub fn extract_query_map(req: http.Request) -> std.SecureMap<str, Vec<str>> needs { std.sys.Random } fails { http.Answered } {
+    decode_pairs(req.query())?
+}
+
+pub fn body_limit(req: http.Request, max_bytes: u64) fails { http.Answered } {
+    if req.head().content_length > max_bytes || req.body_bytes().len() > max_bytes {
+        fail rejected(413, "Payload too large")
+    }
+}
+
+pub fn extract_form_map(req: http.Request, max_bytes: u64 = 1_048_576) -> std.SecureMap<str, Vec<str>> needs { std.sys.Random } fails { http.Answered } {
+    body_limit(req, max_bytes)?
+    require_media_type(req, "application/x-www-form-urlencoded")?
+    decode_pairs(req.body_bytes())?
+}
+
+/// Defaults apply only to absent parameters. Reject ambiguous scalar values.
+pub fn query_value<T: http.ParamValue + Clone>(q: std.SecureMap<str, Vec<str>>, key: str, fallback: Option<T> = .None) -> T fails { http.Answered } {
+    let .Some(values) = q.get_view_str(key) else {
+        if fallback is .Some(value) { return value.clone() }
+        fail rejected(422, "Missing parameter: $key")
+    }
+    if values.len() != 1 { fail rejected(422, "Repeated parameter: $key") }
+    http.ParamValue.from_param<T>(values[0]) ?? fail rejected(422, "Invalid parameter: $key")
+}
+
+pub fn query_str(q: std.SecureMap<str, Vec<str>>, key: str, fallback: Option<str> = .None) -> str fails { http.Answered } {
+    query_value(q, key, fallback)?
+}
+
+pub fn query_i64(q: std.SecureMap<str, Vec<str>>, key: str, fallback: Option<i64> = .None) -> i64 fails { http.Answered } {
+    query_value(q, key, fallback)?
+}
+
+pub fn query_u16(q: std.SecureMap<str, Vec<str>>, key: str, fallback: Option<u16> = .None) -> u16 fails { http.Answered } {
+    query_value(q, key, fallback)?
+}
+
+pub fn query_bool(q: std.SecureMap<str, Vec<str>>, key: str, fallback: Option<bool> = .None) -> bool fails { http.Answered } {
+    query_value(q, key, fallback)?
+}
+
+/// Decode a JSON body and return every validation failure in one RFC 9457 answer.
+pub fn extract_valid_json<T: std.Json>(req: http.Request, validate_fn: T -> Validator, max_bytes: u64 = 1_048_576) -> T fails { http.Answered } {
+    body_limit(req, max_bytes)?
+    require_media_type(req, "application/json")?
+    let input = req.json<T>()?
+    let v = validate_fn(input)
+    if !v.is_ok() {
+        let instance = std.text.from_utf8_slice(req.path()) ?? ""
+        fail http.Answered { answer: http.Response.problem_json(422, (move v).into_problem(instance)) }
+    }
+    input
+}

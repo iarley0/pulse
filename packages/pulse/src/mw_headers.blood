@@ -1,0 +1,244 @@
+namespace pulse;
+
+priv fn allowed(list: str, value: str) -> bool {
+    for item in list.split(",") {
+        if item.trim().eq_ignore_ascii_case(value) { return true }
+    }
+    false
+}
+
+priv fn allowed_exact(list: str, value: str) -> bool {
+    for item in list.split(",") {
+        if item.trim() == value { return true }
+    }
+    false
+}
+
+priv fn split_header_lines(raw: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.split("\r\n") {
+        let .Ok(colon) = try line.find(":") else { continue }
+        let key = line[0..colon].trim()
+        if key.eq_ignore_ascii_case(name) {
+            out.push(line[colon + 1..line.len()].trim())
+        }
+    }
+    out
+}
+
+priv fn request_header_values(req: http.Request, name: str) -> Vec<str> {
+    let raw_bytes = req.rx.view_of()
+    let span = req.head.headers
+    let .Ok(raw) = try std.text.from_utf8_slice(raw_bytes[span.off..span.off + span.len]) else {
+        return []
+    }
+    split_header_lines(raw, name)
+}
+
+priv fn response_header_values(response: http.Response, name: str) -> Vec<str> {
+    split_header_lines(response.headers, name)
+}
+
+priv fn merge_vary(move response: http.Response, required: Vec<str>) -> http.Response {
+    let lines = response_header_values(response, "vary")
+    let tokens: Vec<str> = []
+    let has_star = false
+    for line in lines {
+        for part in line.split(",") {
+            let token = part.trim()
+            if token.is_empty() { continue }
+            if token == "*" { has_star = true }
+            let seen = false
+            for existing in tokens {
+                if existing.eq_ignore_ascii_case(token) { seen = true }
+            }
+            if !seen { tokens.push(token) }
+        }
+    }
+    if has_star { return response }
+    for req_tok in required {
+        let seen = false
+        for existing in tokens {
+            if existing.eq_ignore_ascii_case(req_tok) { seen = true }
+        }
+        if !seen { tokens.push(req_tok.clone()) }
+    }
+    if tokens.is_empty() { return response }
+    (move response).with_header("Vary", std.text.join(tokens, ", "))
+}
+
+priv fn with_preflight_vary(move response: http.Response) -> http.Response {
+    merge_vary(move response, ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"])
+}
+
+pub fn cors(req: http.Request, config: http.CorsConfig) -> Option<http.Response> {
+    let .Some(preflight) = req.cors_preflight(config) else { return .None }
+    let origin = req.header("origin") ?? ""
+    if config.allow_origins.contains("*") || !config.allow_origins.contains(origin) {
+        return .Some(with_preflight_vary(http.Response.status_problem(403)))
+    }
+    if req.header("access-control-request-method") is .Some(method) {
+        if !allowed_exact(config.allow_methods, method) {
+            return .Some(with_preflight_vary(http.Response.status_problem(403)))
+        }
+    }
+    for headers in request_header_values(req, "access-control-request-headers") {
+        for name in headers.split(",") {
+            if !allowed(config.allow_headers, name.trim()) {
+                return .Some(with_preflight_vary(http.Response.status_problem(403)))
+            }
+        }
+    }
+    .Some(with_preflight_vary(move preflight))
+}
+
+@derive(Copy)
+pub struct Compression {
+    pub min_bytes: u64 = 1024
+}
+
+priv fn encoding_weight(params: Vec<str>) -> f64 {
+    if params.len() == 1 { return 1.0 }
+    let param = params[1].trim()
+    if params.len() != 2 || !param.starts_with("q=") { return 0.0 }
+    let q = std.num.parse_f64(param[2..param.len()]) ?? 0.0
+    if q >= 0.0 && q <= 1.0 { q } else { 0.0 }
+}
+
+priv fn encoding(header: str) -> str {
+    let zstd = -1.0
+    let gzip = -1.0
+    let wildcard = 0.0
+    for token in header.split(",") {
+        let parts = std.text.ascii_lower_str(token).split(";")
+        let name = parts[0].trim()
+        let weight = encoding_weight(parts)
+        if name == "zstd" { zstd = weight }
+        if name == "gzip" { gzip = weight }
+        if name == "*" { wildcard = weight }
+    }
+    if zstd < 0.0 { zstd = wildcard }
+    if gzip < 0.0 { gzip = wildcard }
+    if zstd > 0.0 && zstd >= gzip { return "zstd" }
+    if gzip > 0.0 { return "gzip" }
+    ""
+}
+
+priv fn is_incompressible_media_type(content_type: str) -> bool {
+    let media_part = match try content_type.find(";") {
+        .Ok(idx) => content_type[0..idx],
+        .Err(_) => content_type,
+    }
+    let media = std.text.ascii_lower_str(media_part.trim())
+    media.starts_with("image/")
+        || media.starts_with("video/")
+        || media.starts_with("audio/")
+        || media == "application/gzip"
+        || media == "application/zstd"
+        || media == "application/zip"
+        || media == "application/octet-stream"
+        || media == "font/woff2"
+}
+
+pub fn compression(req: http.Request, move response: http.Response, config: Compression = Compression {}) -> http.Response {
+    if response.body.len() < config.min_bytes || response.body.is_empty() || response.body is .SizedEmpty
+        || response.header("content-encoding").is_some()
+        || response.status < 200 || response.status == 204 || response.status == 206 || response.status == 304
+        || is_incompressible_media_type(response.header("content-type") ?? response.content_type) {
+        return response
+    }
+    for cc in response_header_values(response, "cache-control") {
+        if allowed(cc, "no-transform") { return response }
+    }
+    response = merge_vary(move response, ["Accept-Encoding"])
+    let accept_lines = request_header_values(req, "accept-encoding")
+    let combined = std.text.join(accept_lines, ", ")
+    let selected = encoding(combined)
+    if selected.is_empty() { return response }
+    let original_bytes = response.body.as_bytes()
+    let bytes = if selected == "zstd" {
+        std.compress.zstd.compress(original_bytes)
+    } else {
+        std.compress.gzip.compress(original_bytes)
+    }
+    if bytes.len() >= original_bytes.len() {
+        return response
+    }
+    if response.header("etag") is .Some(etag) {
+        if !etag.starts_with("W/") {
+            response = (move response).with_header("ETag", "W/$etag")
+        }
+    }
+    response.body = .Bytes(bytes)
+    (move response).with_header("Content-Encoding", selected)
+}
+
+@derive(Eq, Show)
+pub struct PeerInfo {
+    pub client_ip: str
+    pub proto: str
+    pub host: str
+}
+
+priv fn parse_ip_addr(raw: str) -> Option<std.sys.SocketAddr> {
+    match try std.sys.SocketAddr.parse_ip(raw, 0) {
+        .Ok(addr) => .Some(addr),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_trusted_ip(trusted: Vec<std.sys.SocketAddr>, candidate: str) -> bool {
+    let .Some(addr) = parse_ip_addr(candidate) else { return false }
+    trusted.contains(addr)
+}
+
+priv fn rightmost_header_token(lines: Vec<str>) -> Option<str> {
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let parts = lines[i].split(",")
+        let j = parts.len()
+        while j > 0 {
+            j -= 1
+            let token = parts[j].trim()
+            if !token.is_empty() { return .Some(token) }
+        }
+    }
+    .None
+}
+
+/// Walk the chain right to left across all X-Forwarded-For lines, stopping at the first untrusted address.
+pub fn forwarded_headers(req: http.Request, direct_ip: str, trusted_proxies: Vec<str>) -> PeerInfo {
+    let peer = PeerInfo { client_ip: direct_ip.clone(), proto: "http", host: req.header("host") ?? "" }
+    let trusted: Vec<std.sys.SocketAddr> = []
+    for raw in trusted_proxies {
+        if parse_ip_addr(raw) is .Some(addr) { trusted.push(addr) }
+    }
+    if !is_trusted_ip(trusted, direct_ip) {
+        return peer
+    }
+    let chain: Vec<str> = []
+    for raw in request_header_values(req, "x-forwarded-for") {
+        for part in raw.split(",") {
+            chain.push(part.trim())
+        }
+    }
+    let i = chain.len()
+    while i > 0 && is_trusted_ip(trusted, peer.client_ip) {
+        i -= 1
+        let ip = chain[i].clone()
+        if parse_ip_addr(ip).is_none() { break }
+        peer.client_ip = ip
+    }
+    if rightmost_header_token(request_header_values(req, "x-forwarded-proto")) is .Some(proto) {
+        if proto.eq_ignore_ascii_case("https") {
+            peer.proto = "https"
+        } else if proto.eq_ignore_ascii_case("http") {
+            peer.proto = "http"
+        }
+    }
+    if rightmost_header_token(request_header_values(req, "x-forwarded-host")) is .Some(host) {
+        if http.is_valid_host(host) { peer.host = host }
+    }
+    peer
+}

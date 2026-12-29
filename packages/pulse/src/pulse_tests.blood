@@ -1,3 +1,5 @@
+namespace pulse;
+
 test "validator accumulates multiple field errors into RFC 9457 with type field" {
     let v = Validator.new()
     v.require_non_empty("slug", "   ")
@@ -77,4 +79,98 @@ test "property: validator accepts in-range limit" (seed: u64, mut t: std.Tape) {
     v.require_range_i64("limit", limit, 1, 100)
     assert v.is_ok()
     assert v.error_count() == 0
+}
+
+test "property: strict query decoding preserves repeated keys and order" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(1000)
+    let raw = "ação +&=%/$n"
+    let encoded = ""
+    std.url.encode_form(mut encoded, raw)
+    provide { std.sys.Random.Fixed } {
+        let req = sample_request("/?k=$encoded&%6B=two+words&count=$n&flag=true")?
+        let q = pulse.extract_query_map(req)?
+        let values = q.get("k")?
+        assert values.len() == 2
+        assert values[0] == raw && values[1] == "two words"
+        assert (try pulse.query_str(q, "k")).is_err()
+        assert pulse.query_i64(q, "count")? == n.to_i64()
+        assert pulse.query_bool(q, "flag")?
+        assert pulse.query_u16(q, "missing", .Some(9))? == 9
+    }
+}
+
+test "form and query errors fail closed and headers are case insensitive" {
+    provide { std.sys.Random.Fixed } {
+        let form = sample_request("/?bad=%FF", "a=%2B&a=+&b=65536", "application/x-www-form-urlencoded; charset=UTF-8")?
+        assert pulse.extract_header(form, "HOST")? == "local"
+        let .Err(header) = try pulse.extract_header(form, "x-missing") else { assert false; return }
+        assert header.answer.status == 400
+        let .Err(bad) = try pulse.extract_query_map(form) else { assert false; return }
+        assert bad.answer.status == 400
+        let .Err(large) = try pulse.extract_form_map(form, 4) else { assert false; return }
+        assert large.answer.status == 413
+        let q = pulse.extract_form_map(form)?
+        assert q.get("a")? == ["+", " "]
+        assert (try pulse.query_u16(q, "b", .Some(1))).is_err()
+        assert (try pulse.query_bool(q, "b")).is_err()
+        assert (try pulse.query_str(q, "absent")).is_err()
+    }
+}
+
+type Positive = i64 where self >= 1
+type Limited = i64 where self <= 10
+
+@derive(Copy, std.Json)
+struct Bounds {
+    low: i64
+    high: i64
+}
+
+priv fn validate_bounds(input: Bounds) -> Validator {
+    let v = Validator.new()
+    let _ = check_refined(mut v, "low", "min", "must be positive", Positive.check(input.low))
+    let _ = check_refined(mut v, "high", "max", "must be at most 10", Limited.check(input.high))
+    v
+}
+
+test "property: JSON collects exactly the violated refinements" (seed: u64, mut t: std.Tape) {
+    let low = t.pick(20).to_i64() - 10
+    let high = t.pick(21).to_i64()
+    let req = sample_request("/bounds", std.json.encode(Bounds { low, high }), "Application/JSON; charset=utf-8")?
+    let result = try pulse.extract_valid_json<Bounds>(req, validate_bounds)
+    let expected: u64 = 0
+    if low < 1 { expected += 1 }
+    if high > 10 { expected += 1 }
+    match result {
+        .Ok(input) => assert expected == 0 && input.low >= 1 && input.high <= 10,
+        .Err(e) => {
+            assert expected > 0
+            assert e.answer.status == 422
+            assert e.answer.content_type == "application/problem+json"
+            let p = std.json.decode_bytes<ValidationProblem>(e.answer.body.as_bytes())?
+            assert p.errors.len() == expected
+            assert p.instance == "/bounds"
+        },
+    }
+}
+
+test "JSON enforces the media type and preserves the parser answer" {
+    let wrong = sample_request("/", "{}", "application/jsonx")?
+    let .Err(e) = try pulse.extract_valid_json<Bounds>(wrong, validate_bounds) else { assert false; return }
+    assert e.answer.status == 415
+    let bad = sample_request("/", "{")?
+    let .Err(parser) = try bad.json<Bounds>() else { assert false; return }
+    let .Err(actual) = try pulse.extract_valid_json<Bounds>(bad, validate_bounds) else { assert false; return }
+    assert actual.answer.status == parser.answer.status
+    assert actual.answer.body.as_bytes() == parser.answer.body.as_bytes()
+}
+
+test "JSON enforces body size limit and returns 413 problem+json" {
+    let body = "{\"low\":1,\"high\":2}"
+    let req = sample_request("/bounds", body)?
+    let .Err(too_large) = try pulse.extract_valid_json<Bounds>(req, validate_bounds, 4) else { assert false; return }
+    assert too_large.answer.status == 413
+    assert too_large.answer.content_type == "application/problem+json"
+    let ok = pulse.extract_valid_json<Bounds>(req, validate_bounds, body.len())?
+    assert ok.low == 1 && ok.high == 2
 }

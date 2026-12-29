@@ -1,0 +1,157 @@
+namespace pulse;
+
+pub service RequestId {
+    fn id() -> str
+}
+
+pub layer RequestId.Static(value: str): RequestId {
+    fn id() -> str { value.clone() }
+}
+
+/// Run the inner App in a cancellable scope. Its mutable request must be worker-owned.
+pub fn timeout(req: http.Request, duration: std.time.Duration) -> http.Response needs { http.App, std.tasks.Tasks } {
+    scope {
+        try {
+            with_timeout(duration) {
+                let inner = req.clone()
+                http.App.handle(mut inner)
+            }
+        } catch {
+            std.tasks.Timeout { .. } => http.Response.status_problem(504),
+        }
+    }
+}
+
+pub layer Deadline(duration: std.time.Duration): http.App needs { http.App, std.tasks.Tasks } {
+    fn handle(mut req: http.Request) -> http.Response {
+        timeout(req, duration)
+    }
+    ..
+}
+
+pub fn request_id(req: http.Request) -> str needs { std.sys.Random } fails { http.Answered } {
+    let supplied = req.header("x-request-id") ?? ""
+    if supplied.len() <= 128 && is_valid_token_syntax(supplied) && supplied.is_ascii() {
+        return supplied
+    }
+    let bytes = std.sys.Random.bytes(16) ?? fail rejected(500, "Request ID unavailable")
+    std.enc.hex_str(bytes)
+}
+
+pub shareable service LogSink {
+    fn emit(line: str)
+    fn entries() -> Vec<str> { [] }
+}
+
+pub layer LogSink.Memory: LogSink {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn emit(line: str) { lines.with { mut out => out.push(line.clone()) } }
+    fn entries() -> Vec<str> { lines.with { mut out => out.clone() } }
+}
+
+@derive(std.Json)
+pub struct LogEntry {
+    pub method: str
+    pub route: str
+    pub status: u16
+    pub latency_ms: u64
+    pub request_id: str
+}
+
+pub fn structured_log(req: http.Request, status: u16, start_ns: u64) needs { std.sys.Clock, RequestId, LogSink } {
+    let route = match req.route_pattern() {
+        .Some(pattern) => pattern.to_owned(),
+        .None => "<unmatched>",
+    }
+    let now = std.sys.Clock.now()
+    let latency_ms = if now >= start_ns { (now - start_ns) / 1_000_000 } else { 0 }
+    LogSink.emit(std.json.encode(LogEntry {
+        method: http.method_name(req.method()),
+        route,
+        status,
+        latency_ms,
+        request_id: RequestId.id(),
+    }))
+}
+
+pub struct Route {
+    pub method: http.Method
+    pub path: str
+    pub id: u32
+}
+
+pub fn nest(mut b: http.RouterBuilder, prefix: str, routes: Vec<Route>) fails { http.RouteConflict } {
+    for route in routes {
+        b.add_prefixed(prefix, route.method, route.path, route.id)?
+    }
+}
+
+/// Only matched routes qualify. The prefix must end on a path boundary.
+pub fn in_group(req: http.Request, prefix: str) -> bool {
+    let .Some(pattern) = req.route_pattern() else { return false }
+    if prefix == "/" { return pattern.starts_with("/") }
+    let base = if prefix.len() > 1 && prefix.ends_with("/") {
+        prefix[0..prefix.len() - 1]
+    } else {
+        prefix
+    }
+    pattern == base || pattern.starts_with("$base/")
+}
+
+pub struct Middleware {
+    pub max_body_bytes: u64 = 1_048_576
+    pub duration: std.time.Duration = std.time.seconds(30)
+    pub cors: http.CorsConfig = http.CorsConfig {}
+    pub compression: Compression = Compression {}
+}
+
+/// Run global middleware around route selection, including 404 and 405.
+@inline
+pub fn pipeline(req: http.Request, config: Middleware) -> http.Response
+    needs { http.App, std.sys.Random, std.sys.Clock, LogSink, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let id = try { request_id(req)? } catch { e => return e.answer }
+    provide { RequestId.Static(id) } {
+        let response = try {
+            body_limit(req, config.max_body_bytes)?
+            if cors(req, config.cors) is .Some(preflight) {
+                preflight
+            } else if http.unmatched_response(req) is .Some(unmatched) {
+                unmatched
+            } else {
+                timeout(req, config.duration)
+            }
+        } catch {
+            e => e.answer,
+        }
+        if !(req.method() is .Options) && !config.cors.allow_origins.contains("*") {
+            req.apply_cors(mut response, config.cors)
+        }
+        let out = compression(req, move response, config.compression)
+        structured_log(req, out.status, start)
+        (move out).with_header("X-Request-Id", id)
+    }
+}
+
+pub layer Stack(config: Middleware): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.tasks.Tasks, LogSink } {
+    fn handle(mut req: http.Request) -> http.Response { pipeline(req, config) }
+    ..
+}
+
+/// Apply route-scoped body limit and timeout only to a matched group, leaving
+/// global concerns (request ID, logging, CORS, compression) to an enclosing Stack.
+pub layer Group(prefix: str, config: Middleware): http.App
+    needs { http.App, std.tasks.Tasks } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if in_group(req, prefix) {
+            return try {
+                body_limit(req, config.max_body_bytes)?
+                timeout(req, config.duration)
+            } catch {
+                e => e.answer,
+            }
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}

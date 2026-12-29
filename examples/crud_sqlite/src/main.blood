@@ -161,11 +161,15 @@ pub fn create_item(input: CreateItemInput) -> Item needs { sql.Db, AuthUser } fa
 }
 
 pub fn get_item_by_slug(slug: str) -> Item needs { sql.Db } fails { sql.Error, ItemError } {
+    find_item(.Auto, slug)?
+}
+
+priv fn find_item(tx: sql.TxScope, slug: str) -> Item needs { sql.Db } fails { sql.Error, ItemError } {
     if !is_valid_slug(slug) {
         fail ItemError.InvalidSlug
     }
     let out = sql.Db.run(
-        .Auto,
+        tx,
         .Query,
         "SELECT id, slug, name, price_cents FROM items WHERE slug = ?",
         [.Text(slug.clone())],
@@ -202,102 +206,166 @@ pub fn delete_item_by_slug(slug: str) -> () needs { sql.Db, AuthUser } fails { s
     }
 }
 
-fn handle_create(req: http.Request) -> http.Response needs { sql.Db, AuthVerifier } {
-    let auth = try authenticate_token(req.bearer())
-    let .Ok(principal) = auth else {
-        let .Err(err) = auth else { return http.Response.status_problem(401) }
-        return http.Response.problem(move err)
+@derive(std.Json)
+struct Health {
+    status: str
+    timestamp_ns: i64
+}
+
+type Page = u32 where self >= 1
+type PageSize = u16 where self >= 1 && self <= 100
+
+priv fn list_items(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, http.Answered } {
+    let query = pulse.extract_query_map(req)?
+    let page = pulse.query_value<u32>(query, "page", .Some(1))?
+    let size = pulse.query_u16(query, "page_size", .Some(20))?
+    let v = Validator.new()
+    let _ = check_refined(mut v, "page", "range", "must be at least 1", Page.check(page))
+    let _ = check_refined(mut v, "page_size", "range", "must be between 1 and 100", PageSize.check(size))
+    if (move v).into_error_response("/v1/items") is .Some(error) { return error }
+
+    let offset = (page.to_i64() - 1) * size.to_i64()
+    let result = sql.Db.run(.Auto, .Query,
+        "SELECT id, slug, name, price_cents FROM items ORDER BY id LIMIT ? OFFSET ?",
+        [.Int(size.to_i64()), .Int(offset)], 0)?
+    let .Rows { rows } = result else { fail sql.Error.Decode }
+    let items: Vec<Item> = []
+    for row in rows.items { items.push(decode_item_row(row)?) }
+    http.Response.json(200, items)
+}
+
+@derive(std.Json)
+struct PatchItemInput {
+    slug: Option<str> = .None
+    name: Option<str> = .None
+    price_cents: Option<i64> = .None
+}
+
+priv fn validate_patch(input: PatchItemInput) -> Validator {
+    let v = Validator.new()
+    v.check(input.slug.is_some() || input.name.is_some() || input.price_cents.is_some(),
+        "body", "required", "provide at least one change")
+    if input.slug is .Some(slug) {
+        v.check(is_valid_slug(slug), "slug", "pattern", "expected 2-64 path-safe characters")
     }
-    let decoded = try req.json<CreateItemInput>()
-    let .Ok(input) = decoded else {
-        let .Err(answered) = decoded else { return http.Response.status_problem(400) }
-        return answered.answer
+    if input.name is .Some(name) { v.require_non_empty("name", name) }
+    if input.price_cents is .Some(price) {
+        v.require_range_i64("price_cents", price, 0, 1_000_000_000)
     }
-    let v = validate_create_item(input)
-    if (move v).into_error_response("/v1/items") is .Some(resp) {
-        return resp
-    }
+    v
+}
+
+priv fn patch_item(slug: str, input: PatchItemInput) -> Item needs { sql.Db, AuthUser } fails { sql.Error, ItemError } {
+    let _caller = AuthUser.principal()
+    let tx = sql.Db.begin(.Immediate)?
+    errdefer { sql.Db.rollback(tx) ?? () }
+    let item = find_item(.In(tx), slug)?
+    if input.slug is .Some(new_slug) { item.slug = new_slug.clone() }
+    if input.name is .Some(name) { item.name = name.clone() }
+    if input.price_cents is .Some(price) { item.price_cents = price }
+    let _ = sql.Db.run(.In(tx), .Exec,
+        "UPDATE items SET slug = ?, name = ?, price_cents = ? WHERE id = ?",
+        [.Text(item.slug.clone()), .Text(item.name.clone()), .Int(item.price_cents), .Int(item.id)], 0)?
+    sql.Db.commit(tx)?
+    item
+}
+
+priv fn handle_write(req: http.Request) -> http.Response
+    needs { sql.Db, AuthVerifier } fails { sql.Error, ItemError, http.Answered } {
+    let principal = pulse.authorize(req)?
     provide { AuthUser.Static(principal) } {
-        try {
-            let item = create_item(input)?
-            http.Response.json(201, item)
-        } catch {
-            ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
-            ItemError.NotFound => http.Response.problem(ItemError.NotFound),
-            ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
-            e => db_problem_response(e),
+        if req.method() is .Post {
+            let input = pulse.extract_valid_json<CreateItemInput>(req, validate_create_item)?
+            return http.Response.json(201, create_item(input)?)
         }
-    }
-}
-
-fn handle_get(req: http.Request) -> http.Response needs { sql.Db } {
-    let .Some(slug) = req.param(0) else {
-        return http.Response.problem(ItemError.NotFound)
-    }
-    try {
-        let item = get_item_by_slug(slug)?
-        http.Response.json(200, item)
-    } catch {
-        ItemError.NotFound => http.Response.problem(ItemError.NotFound),
-        ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
-        ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
-        e => db_problem_response(e),
-    }
-}
-
-fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, AuthVerifier } {
-    let auth = try authenticate_token(req.bearer())
-    let .Ok(principal) = auth else {
-        let .Err(err) = auth else { return http.Response.status_problem(401) }
-        return http.Response.problem(move err)
-    }
-    let .Some(slug) = req.param(0) else {
-        return http.Response.problem(ItemError.NotFound)
-    }
-    provide { AuthUser.Static(principal) } {
-        try {
-            delete_item_by_slug(slug)?
-            http.Response.no_content()
-        } catch {
-            ItemError.NotFound => http.Response.problem(ItemError.NotFound),
-            ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
-            ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
-            e => db_problem_response(e),
+        let .Some(slug) = req.param(0) else { fail ItemError.NotFound }
+        if req.method() is .Patch {
+            let patch = pulse.extract_valid_json<PatchItemInput>(req, validate_patch)?
+            return http.Response.json(200, patch_item(slug, patch)?)
         }
+        delete_item_by_slug(slug)?
+        http.Response.no_content()
     }
 }
 
-pub layer ItemsApp: http.App needs { sql.Db, AuthVerifier } {
+priv layer ItemRoutes: http.App needs { sql.Db, AuthVerifier, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Post, "/v1/items", 1)?
-        b.add(.Get, "/v1/items/{slug}", 2)?
-        b.add(.Delete, "/v1/items/{slug}", 3)?
+        b.add(.Get, "/health", 0)?
+        pulse.nest(mut b, "/v1", [
+            pulse.Route { method: .Post, path: "/items", id: 1 },
+            pulse.Route { method: .Get, path: "/items/{slug}", id: 2 },
+            pulse.Route { method: .Delete, path: "/items/{slug}", id: 3 },
+            pulse.Route { method: .Patch, path: "/items/{slug}", id: 4 },
+            pulse.Route { method: .Get, path: "/items", id: 5 },
+        ])?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(unmatched) {
-            return unmatched
-        }
-        match req.route_id() {
-            1 => handle_create(req),
-            2 => handle_get(req),
-            3 => handle_delete(req),
-            _ => http.Response.problem(ItemError.NotFound),
+        try {
+            match req.route_id() {
+                0 => http.Response.json(200, Health { status: "ok", timestamp_ns: std.sys.Clock.wall().ns }),
+                1 | 3 | 4 => handle_write(req)?,
+                2 => {
+                    let .Some(slug) = req.param(0) else { fail ItemError.NotFound }
+                    http.Response.json(200, get_item_by_slug(slug)?)
+                },
+                5 => list_items(req)?,
+                _ => http.Response.problem(ItemError.NotFound),
+            }
+        } catch {
+            http.Answered { answer } => answer,
+            ItemError.NotFound => http.Response.problem(ItemError.NotFound),
+            ItemError.DuplicateSlug => http.Response.problem(ItemError.DuplicateSlug),
+            ItemError.InvalidSlug => http.Response.problem(ItemError.InvalidSlug),
+            e => db_problem_response(e),
         }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { sql.Error, http.ClientError } {
+priv fn item_policy() -> pulse.Middleware {
+    pulse.Middleware {
+        max_body_bytes: item_max_body_bytes(),
+        duration: std.time.seconds(5),
+        cors: http.CorsConfig {
+            allow_origins: ["http://localhost:3000"],
+            allow_methods: "GET, POST, PATCH, DELETE, OPTIONS",
+            allow_headers: "Authorization, Content-Type, X-Request-Id",
+        },
+    }
+}
+
+priv fn item_max_body_bytes() -> u64 { 16_384 }
+
+priv layer ItemsStack: http.App needs { http.App, std.sys.Clock, std.sys.Random, std.tasks.Tasks, pulse.LogSink } {
+    fn handle(mut req: http.Request) -> http.Response { pulse.pipeline(req, item_policy()) }
+    ..
+}
+
+pub layer ItemsApp = { ItemRoutes, ItemsStack }
+
+priv layer JsonLog: pulse.LogSink needs { std.sys.Stdio } {
+    fn emit(line: str) { std.sys.Stdio.eprintln(line) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let path = std.sys.Env.var_non_empty("PULSE_DB") ?? "items.sqlite"
+    let port = std.num.parse_u16(std.sys.Env.var_non_empty("PULSE_PORT") ?? "8080") ?? 0
+    let token = std.sys.Env.var_non_empty("PULSE_TOKEN") ?? ""
+    if port == 0 || !is_valid_token_syntax(token) {
+        std.sys.Stdio.eprintln("Set PULSE_TOKEN and use a port between 1 and 65535.")
+        return 1
+    }
     let user = Principal { subject: "demo", role: "admin" }
     try {
-        provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("demo-token", user), ItemsApp, http.Call.Loopback } {
+        provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Open(path, sql.sqlite.OpenOptions {}),
+            AuthVerifier.Static(token, user), JsonLog, ItemsApp } {
             init_schema()?
-            let req = http.ClientRequest.get("http://localhost/v1/items/missing")
-            let resp = http.Call.execute(req)?
-            if resp.status == 404 { 0 } else { 1 }
+            pulse.serve(pulse.ServerConfig { port, max_body_bytes: item_max_body_bytes() })?
+            0
         }
     } catch {
-        sql.Error.Internal => { std.sys.Stdio.eprintln("crud_sqlite: internal db error"); 1 },
-        e => { std.sys.Stdio.eprintln("crud_sqlite: startup failed"); fail e },
+        sql.Error.Connection => { std.sys.Stdio.eprintln("Failed to open SQLite database."); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP server I/O error."); 1 },
+        _err => { std.sys.Stdio.eprintln("CRUD startup failed."); 1 },
     }
 }
