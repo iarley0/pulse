@@ -36,16 +36,12 @@ priv fn server_options(config: ServerConfig) -> http.ServeOptions fails { std.sy
 
 /// Run the HTTP/1.1 reactor until SIGINT or SIGTERM, then drain active connections.
 pub fn serve(config: ServerConfig)
-    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, http.RouteConflict } {
     let options = server_options(config)?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let listener = http.listen_on(options.addr, config.port)?
     defer std.sys.Net.close_quiet(move listener)
-    provide { Deadline(config.write_timeout) } {
-        scope {
-            http.serve_on_signals(listener, signals, options) { _ => http.TickAction.Continue }?
-        }
-    }
+    http.serve_on_signals(listener, signals, options) { _ => http.TickAction.Continue }?
 }

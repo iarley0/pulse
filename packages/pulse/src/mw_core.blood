@@ -63,11 +63,13 @@ pub fn structured_log(req: http.Request, status: u16, start_ns: u64) needs { std
         .Some(pattern) => pattern.to_owned(),
         .None => "<unmatched>",
     }
+    let now = std.sys.Clock.now()
+    let latency_ms = if now >= start_ns { (now - start_ns) / 1_000_000 } else { 0 }
     LogSink.emit(std.json.encode(LogEntry {
         method: http.method_name(req.method()),
         route,
         status,
-        latency_ms: (std.sys.Clock.now() - start_ns) / 1_000_000,
+        latency_ms,
         request_id: RequestId.id(),
     }))
 }
@@ -87,7 +89,13 @@ pub fn nest(mut b: http.RouterBuilder, prefix: str, routes: Vec<Route>) fails { 
 /// Only matched routes qualify. The prefix must end on a path boundary.
 pub fn in_group(req: http.Request, prefix: str) -> bool {
     let .Some(pattern) = req.route_pattern() else { return false }
-    pattern == prefix || pattern.starts_with("$prefix/")
+    if prefix == "/" { return pattern.starts_with("/") }
+    let base = if prefix.len() > 1 && prefix.ends_with("/") {
+        prefix[0..prefix.len() - 1]
+    } else {
+        prefix
+    }
+    pattern == base || pattern.starts_with("$base/")
 }
 
 pub struct Middleware {
@@ -130,11 +138,19 @@ pub layer Stack(config: Middleware): http.App needs { http.App, std.sys.Random, 
     ..
 }
 
-/// Apply a policy only to a matched group, forwarding other requests untouched.
+/// Apply route-scoped body limit and timeout only to a matched group, leaving
+/// global concerns (request ID, logging, CORS, compression) to an enclosing Stack.
 pub layer Group(prefix: str, config: Middleware): http.App
-    needs { http.App, std.sys.Random, std.sys.Clock, std.tasks.Tasks, LogSink } {
+    needs { http.App, std.tasks.Tasks } {
     fn handle(mut req: http.Request) -> http.Response {
-        if in_group(req, prefix) { return pipeline(req, config) }
+        if in_group(req, prefix) {
+            return try {
+                body_limit(req, config.max_body_bytes)?
+                timeout(req, config.duration)
+            } catch {
+                e => e.answer,
+            }
+        }
         http.App.handle(mut req)
     }
     ..

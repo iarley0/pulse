@@ -65,5 +65,12 @@ test "test client encodes query and JSON without sockets, forwards headers and p
         let p = malformed.assert_problem(422)?
         assert p.errors.is_empty()
         assert (try client.get("/").header("bad", "a\r\nb")).is_err()
+        let no_slash = client.patch("echo").query("a+b", "k").json("v").added_header("X-Multi", "1")?.added_header("X-Multi", "2")?.send()?
+        no_slash.assert_status(200)
+        assert no_slash.assert_json<str>()? == "k v  0"
+        let opts = client.options("/echo").send()?
+        opts.assert_status(405)
+        let hd = client.head("/echo").send()?
+        hd.assert_status(405)
     }
 }

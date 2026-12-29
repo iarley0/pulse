@@ -324,7 +324,7 @@ priv layer ItemRoutes: http.App needs { sql.Db, AuthVerifier, std.sys.Clock, std
 
 priv fn item_policy() -> pulse.Middleware {
     pulse.Middleware {
-        max_body_bytes: 16_384,
+        max_body_bytes: item_max_body_bytes(),
         duration: std.time.seconds(5),
         cors: http.CorsConfig {
             allow_origins: ["http://localhost:3000"],
@@ -333,6 +333,8 @@ priv fn item_policy() -> pulse.Middleware {
         },
     }
 }
+
+priv fn item_max_body_bytes() -> u64 { 16_384 }
 
 priv layer ItemsStack: http.App needs { http.App, std.sys.Clock, std.sys.Random, std.tasks.Tasks, pulse.LogSink } {
     fn handle(mut req: http.Request) -> http.Response { pulse.pipeline(req, item_policy()) }
@@ -358,7 +360,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Open(path, sql.sqlite.OpenOptions {}),
             AuthVerifier.Static(token, user), JsonLog, ItemsApp } {
             init_schema()?
-            pulse.serve(pulse.ServerConfig { port })?
+            pulse.serve(pulse.ServerConfig { port, max_body_bytes: item_max_body_bytes() })?
             0
         }
     } catch {

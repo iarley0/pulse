@@ -12,11 +12,24 @@ pub struct TestResponse {
 }
 
 priv fn start_request(method: http.Method, path: str) -> TestRequest {
-    TestRequest { request: http.ClientRequest.new(method, "http://localhost$path") }
+    let slash = if path.starts_with("/") { "" } else { "/" }
+    TestRequest { request: http.ClientRequest.new(method, "http://localhost$slash$path") }
+}
+
+pub fn TestClient.request(_client: TestClient, method: http.Method, path: str) -> TestRequest {
+    start_request(method, path)
 }
 
 pub fn TestClient.get(_client: TestClient, path: str) -> TestRequest {
     start_request(.Get, path)
+}
+
+pub fn TestClient.head(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Head, path)
+}
+
+pub fn TestClient.options(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Options, path)
 }
 
 pub fn TestClient.post(_client: TestClient, path: str) -> TestRequest {
@@ -37,6 +50,10 @@ pub fn TestClient.delete(_client: TestClient, path: str) -> TestRequest {
 
 pub fn TestRequest.header(move r: TestRequest, name: str, value: str) -> TestRequest fails { http.InvalidHeader } {
     TestRequest { request: (move r.request).with_header(name, value)? }
+}
+
+pub fn TestRequest.added_header(move r: TestRequest, name: str, value: str) -> TestRequest fails { http.InvalidHeader } {
+    TestRequest { request: (move r.request).with_added_header(name, value)? }
 }
 
 pub fn TestRequest.bearer(move r: TestRequest, token: str) -> TestRequest fails { http.InvalidHeader } {
@@ -81,7 +98,17 @@ pub fn TestResponse.assert_header_contains(r: TestResponse, name: str, needle: s
 }
 
 pub fn TestResponse.assert_json<T: std.Json>(r: TestResponse) -> T needs { std.test.Asserts } fails { http.ClientError } {
-    r.assert_header_contains("content-type", "json")
+    let .Some(ct) = r.response.header("content-type") else {
+        std.test.fail_msg("missing header: content-type")
+        return r.response.json<T>()?
+    }
+    let media_part = match try ct.find(";") {
+        .Ok(idx) => ct[0..idx],
+        .Err(_) => ct,
+    }
+    let media = std.text.ascii_lower_str(media_part.trim())
+    std.test.assert_msg(media == "application/json" || media.ends_with("+json"),
+        "expected JSON content-type, got $ct")
     r.response.json<T>()?
 }
 

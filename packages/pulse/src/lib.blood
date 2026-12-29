@@ -15,6 +15,6 @@ pub fn authorize(req: http.Request) -> Principal needs { AuthVerifier } fails { 
     try {
         authenticate(req.header("authorization"))?
     } catch {
-        e => fail http.Answered { answer: http.Response.problem(move e) },
+        e => fail http.Answered { answer: http.Response.problem(move e).with_header("WWW-Authenticate", "Bearer") },
     }
 }
