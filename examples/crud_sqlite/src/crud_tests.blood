@@ -1,0 +1,143 @@
+test "http loopback end-to-end CRUD, 401, 405, 422 RFC 9457, 409, and 404" {
+    let user = Principal { subject: "bob", role: "editor" }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("tok-1", user), ItemsApp, http.Call.Loopback } {
+        init_schema()?
+
+        // 1. Wrong method -> 405 with Allow header
+        let wrong_method_req = http.ClientRequest.put("http://localhost/v1/items")
+        let wrong_method_resp = http.Call.execute(wrong_method_req)?
+        assert wrong_method_resp.status == 405
+        assert wrong_method_resp.header("allow").is_some()
+
+        // 2. Auth rejection -> 401 and protected write MUST NOT execute
+        let unauth_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_json(CreateItemInput { slug: "guarded", name: "Guarded", price_cents: 100 })
+        let unauth_resp = http.Call.execute(unauth_req)?
+        assert unauth_resp.status == 401
+        let unauth_check_req = http.ClientRequest.get("http://localhost/v1/items/guarded")
+        let unauth_check_resp = http.Call.execute(unauth_check_req)?
+        assert unauth_check_resp.status == 404
+
+        // 3. Invalid bearer control byte -> 401
+        let bad_auth_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_header("authorization", "Bearer bad token")?
+            .with_json(CreateItemInput { slug: "widget", name: "Widget", price_cents: 1200 })
+        let bad_auth_resp = http.Call.execute(bad_auth_req)?
+        assert bad_auth_resp.status == 401
+
+        // 4. Malformed JSON preserves http.Answered response (422 application/problem+json)
+        let bad_json_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_header("content-type", "application/json")?
+            .with_text_body("{not-json")
+        let bad_json_resp = http.Call.execute(bad_json_req)?
+        assert bad_json_resp.status == 422
+        assert bad_json_resp.header("content-type") == .Some("application/problem+json")
+
+        // 5. Multiple validation errors accumulated -> 422 RFC 9457 with "type", content-type, and "errors"
+        let invalid_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_json(CreateItemInput { slug: "", name: "   ", price_cents: -10 })
+        let invalid_resp = http.Call.execute(invalid_req)?
+        assert invalid_resp.status == 422
+        assert invalid_resp.header("content-type") == .Some("application/problem+json")
+        let invalid_body = std.text.from_utf8(invalid_resp.body)?
+        assert invalid_body.contains("\"type\":\"https://httpstatuses.io/422\"")
+        assert !invalid_body.contains("\"kind\":")
+        assert invalid_body.contains("\"errors\":[")
+
+        // 6. Create item -> 201
+        let create_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_json(CreateItemInput { slug: "widget", name: "Widget", price_cents: 1200 })
+        let create_resp = http.Call.execute(create_req)?
+        assert create_resp.status == 201
+
+        // 7. Get created item -> 200
+        let get_req = http.ClientRequest.get("http://localhost/v1/items/widget")
+        let get_resp = http.Call.execute(get_req)?
+        assert get_resp.status == 200
+
+        // 8. Duplicate slug conflict -> 409
+        let dup_req = http.ClientRequest.post("http://localhost/v1/items")
+            .with_bearer("tok-1")?
+            .with_json(CreateItemInput { slug: "widget", name: "Duplicate", price_cents: 500 })
+        let dup_resp = http.Call.execute(dup_req)?
+        assert dup_resp.status == 409
+
+        // 9. Delete existing item -> 204
+        let del_req = http.ClientRequest.delete("http://localhost/v1/items/widget")
+            .with_bearer("tok-1")?
+        let del_resp = http.Call.execute(del_req)?
+        assert del_resp.status == 204
+
+        // 10. Missing item -> 404
+        let miss_req = http.ClientRequest.get("http://localhost/v1/items/widget")
+        let miss_resp = http.Call.execute(miss_req)?
+        assert miss_resp.status == 404
+    }
+}
+
+test "slug validation rejects path traversal, encoded slash, and controls" {
+    assert is_valid_slug("widget-01_ok")
+    assert !is_valid_slug("a")
+    assert !is_valid_slug("../etc")
+    assert !is_valid_slug("a/b")
+    assert !is_valid_slug("a%2Fb")
+    assert !is_valid_slug("a\nb")
+    assert !is_valid_slug("a b")
+}
+
+test "crud_sqlite lifecycle with Memory db and AuthUser" {
+    let user = Principal { subject: "bob", role: "editor" }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, AuthVerifier.Static("tok-1", user) } {
+        init_schema()?
+
+        let principal = authenticate(.Some("Bearer tok-1"))?
+        provide { AuthUser.Static(principal) } {
+            let created = create_item(CreateItemInput {
+                slug: "widget",
+                name: "Widget",
+                price_cents: 1200,
+            })?
+            assert created.slug == "widget"
+            assert created.price_cents == 1200
+
+            let fetched = get_item_by_slug("widget")?
+            assert fetched.name == "Widget"
+            assert fetched.price_cents == 1200
+
+            let dup_err = try {
+                let _ = create_item(CreateItemInput {
+                    slug: "widget",
+                    name: "Duplicate",
+                    price_cents: 500,
+                })?
+                ItemError.NotFound
+            } catch {
+                ItemError.DuplicateSlug => ItemError.DuplicateSlug,
+                ItemError.NotFound => ItemError.NotFound,
+                ItemError.InvalidSlug => ItemError.InvalidSlug,
+                e => fail e,
+            }
+            assert dup_err == .DuplicateSlug
+            let dup_prob = http.Problem.into_problem(move dup_err)
+            assert dup_prob.status == .Some(409)
+
+            delete_item_by_slug("widget")?
+        }
+
+        let miss_err = try {
+            let _ = get_item_by_slug("widget")?
+            ItemError.DuplicateSlug
+        } catch {
+            ItemError.NotFound => ItemError.NotFound,
+            ItemError.DuplicateSlug => ItemError.DuplicateSlug,
+            ItemError.InvalidSlug => ItemError.InvalidSlug,
+            e => fail e,
+        }
+        assert miss_err == .NotFound
+        let miss_prob = http.Problem.into_problem(move miss_err)
+        assert miss_prob.status == .Some(404)
+    }
+}

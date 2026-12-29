@@ -1,0 +1,2 @@
+// Pulse: thin Axum-inspired ergonomics over anomalyco/blood pkg/http.
+// See docs/adr-001-router-effects.md for the compile-time route table decision.

@@ -1,0 +1,132 @@
+/// A single field-level validation failure included in an RFC 9457 response.
+@derive(Eq, Show, std.Json)
+pub struct FieldError {
+    pub field: str
+    pub code: str
+    pub message: str
+}
+
+/// RFC 9457 Problem Details payload extended with accumulated `errors`.
+/// Uses `@std.Json(rename: "type")` to match `http.ProblemDetails` wire format.
+@derive(Eq, Show, std.Json)
+pub struct ValidationProblem {
+    @std.Json(rename: "type", omit_empty: true) pub kind: str
+    @std.Json(omit_empty: true) pub title: str
+    pub status: u16
+    @std.Json(omit_empty: true) pub detail: str
+    @std.Json(omit_empty: true) pub instance: str
+    pub errors: Vec<FieldError>
+}
+
+pub fn validation_problem_base(instance: str) -> http.ProblemDetails {
+    let base = http.ProblemDetails.from_status(422)
+    http.ProblemDetails {
+        kind: "https://httpstatuses.io/422",
+        title: "Validation Failed",
+        status: base.status,
+        detail: "One or more fields failed validation.",
+        instance: instance.clone(),
+    }
+}
+
+pub fn ValidationProblem.to_problem_details(p: ValidationProblem) -> http.ProblemDetails {
+    http.ProblemDetails {
+        kind: p.kind.clone(),
+        title: p.title.clone(),
+        status: .Some(p.status),
+        detail: p.detail.clone(),
+        instance: p.instance.clone(),
+    }
+}
+
+/// Accumulates validation errors across all fields before failing with HTTP 422.
+@derive(Show)
+pub struct Validator {
+    pub errors: Vec<FieldError>
+}
+
+pub fn Validator.new() -> Validator {
+    Validator { errors: [] }
+}
+
+pub fn Validator.check(
+    mut v: Validator,
+    ok: bool,
+    field: str,
+    code: str,
+    message: str
+) {
+    if !ok {
+        v.errors.push(FieldError {
+            field: field.clone(),
+            code: code.clone(),
+            message: message.clone(),
+        })
+    }
+}
+
+pub fn Validator.require_non_empty(mut v: Validator, field: str, value: str) {
+    let trimmed = value.trim()
+    v.check(!trimmed.is_empty(), field, "required", "must not be empty")
+}
+
+/// Checks UTF-8 byte length (`value.len()`) is within `[min, max]`.
+pub fn Validator.require_len(
+    mut v: Validator,
+    field: str,
+    value: str,
+    min: u64,
+    max: u64
+) {
+    let len = value.len()
+    v.check(
+        len >= min && len <= max,
+        field,
+        "length",
+        "length in bytes must be between $min and $max"
+    )
+}
+
+pub fn Validator.require_range_i64(
+    mut v: Validator,
+    field: str,
+    value: i64,
+    min: i64,
+    max: i64
+) {
+    v.check(
+        value >= min && value <= max,
+        field,
+        "range",
+        "value must be between $min and $max"
+    )
+}
+
+pub fn Validator.is_ok(v: Validator) -> bool {
+    v.errors.is_empty()
+}
+
+pub fn Validator.error_count(v: Validator) -> u64 {
+    v.errors.len()
+}
+
+pub fn Validator.into_problem(move v: Validator, instance: str) -> ValidationProblem {
+    let base = validation_problem_base(instance)
+    ValidationProblem {
+        kind: base.kind,
+        title: base.title,
+        status: base.status ?? 422,
+        detail: base.detail,
+        instance: base.instance,
+        errors: v.errors,
+    }
+}
+
+/// Returns `.None` when the validator has no errors, or `.Some(422 ProblemDetails)` when invalid.
+pub fn Validator.into_error_response(move v: Validator, instance: str) -> Option<http.Response> {
+    if v.is_ok() {
+        return .None
+    }
+    let problem = v.into_problem(instance)
+    .Some(http.Response.problem_json(422, problem))
+}

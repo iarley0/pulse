@@ -1,0 +1,105 @@
+/// Authenticated identity provided to guarded endpoints via `needs { AuthUser }`.
+@derive(Eq, Show, std.Json)
+pub struct Principal {
+    pub subject: str
+    pub role: str
+}
+
+/// Request-scoped effect required by protected handlers.
+pub service AuthUser {
+    fn principal() -> Principal
+}
+
+/// Token verifier effect used by auth guards.
+pub service AuthVerifier {
+    fn verify(token: str) -> Option<Principal>
+}
+
+/// Failure returned when an auth guard rejects a request.
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    MissingToken
+    InvalidToken
+}
+
+impl http.Problem for AuthError {
+    fn into_problem(move value: AuthError) -> http.ProblemDetails {
+        let base = http.ProblemDetails.from_status(401)
+        let detail = match value {
+            .MissingToken => "missing bearer authorization token",
+            .InvalidToken => "invalid bearer authorization token",
+        }
+        http.ProblemDetails {
+            kind: "https://httpstatuses.io/401",
+            title: "Unauthorized",
+            status: base.status,
+            detail: detail,
+            instance: "",
+        }
+    }
+}
+
+/// Returns true if the token is non-empty and contains no ASCII whitespace or control bytes.
+pub fn is_valid_token_syntax(token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts and validates the syntax of a `"Bearer <token>"` header value.
+pub fn extract_bearer(header: Option<str>) -> Option<str> {
+    let .Some(raw) = header else { return .None }
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("Bearer ") && !trimmed.starts_with("bearer ") {
+        return .None
+    }
+    let token = trimmed[7..trimmed.len()].trim()
+    if !is_valid_token_syntax(token) {
+        return .None
+    }
+    .Some(token)
+}
+
+/// Validates a bearer token via `AuthVerifier` and returns the authenticated `Principal`.
+pub fn authenticate_token(token: Option<str>) -> Principal needs { AuthVerifier } fails { AuthError } {
+    let .Some(tok) = token else {
+        fail .MissingToken
+    }
+    if !is_valid_token_syntax(tok) {
+        fail .InvalidToken
+    }
+    let .Some(user) = AuthVerifier.verify(tok) else {
+        fail .InvalidToken
+    }
+    user
+}
+
+/// Validates a raw `Authorization` header via `AuthVerifier` and returns the authenticated `Principal`.
+pub fn authenticate(auth_header: Option<str>) -> Principal needs { AuthVerifier } fails { AuthError } {
+    authenticate_token(extract_bearer(auth_header))?
+}
+
+/// Static `AuthUser` layer for tests and guarded request scopes.
+pub layer AuthUser.Static(p: Principal): AuthUser {
+    fn principal() -> Principal { p.clone() }
+}
+
+/// Static bearer-token verifier layer using constant-time comparison (`std.crypto.ct_eq`).
+pub layer AuthVerifier.Static(expected_token: str, principal: Principal): AuthVerifier {
+    fn verify(token: str) -> Option<Principal> {
+        let a = std.bytes.of_str(token)
+        let b = std.bytes.of_str(expected_token)
+        if std.crypto.ct_eq(a, b) {
+            .Some(principal.clone())
+        } else {
+            .None
+        }
+    }
+}

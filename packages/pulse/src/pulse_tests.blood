@@ -1,0 +1,80 @@
+test "validator accumulates multiple field errors into RFC 9457 with type field" {
+    let v = Validator.new()
+    v.require_non_empty("slug", "   ")
+    v.require_len("slug", "a", 2, 64)
+    v.require_range_i64("limit", 500, 1, 100)
+
+    assert !v.is_ok()
+    assert v.error_count() == 3
+
+    let problem = (move v).into_problem("/v1/items")
+    assert problem.status == 422
+    assert problem.title == "Validation Failed"
+    assert problem.kind == "https://httpstatuses.io/422"
+    assert problem.instance == "/v1/items"
+    assert problem.errors.len() == 3
+
+    let encoded = std.json.encode(problem)
+    assert encoded.contains("\"type\":\"https://httpstatuses.io/422\"")
+    assert !encoded.contains("\"kind\":")
+    assert encoded.contains("\"errors\":[")
+
+    let base = problem.to_problem_details()
+    assert base.effective_type() == "https://httpstatuses.io/422"
+}
+
+test "validator valid case produces no error response and require_len counts UTF-8 bytes" {
+    let ok = Validator.new()
+    ok.require_len("name", "ok", 2, 4)
+    assert ok.is_ok()
+    let resp = (move ok).into_error_response("/v1/items")
+    assert resp.is_none()
+
+    // "é" is 2 UTF-8 bytes.
+    let utf8 = Validator.new()
+    utf8.require_len("name", "é", 1, 1)
+    assert !utf8.is_ok()
+}
+
+test "auth extract_bearer rejects whitespace and control bytes" {
+    assert extract_bearer(.None) == .None
+    assert extract_bearer(.Some("Basic abc")) == .None
+    assert extract_bearer(.Some("Bearer    ")) == .None
+    assert extract_bearer(.Some("Bearer a b")) == .None
+    assert extract_bearer(.Some("Bearer a\nb")) == .None
+    assert extract_bearer(.Some("Bearer secret-token")) == .Some("secret-token")
+    assert extract_bearer(.Some("bearer secret-token")) == .Some("secret-token")
+}
+
+test "auth guard accepts valid token and rejects missing or invalid tokens" {
+    let user = Principal { subject: "alice", role: "admin" }
+    provide { AuthVerifier.Static("good-token", user) } {
+        let got = authenticate(.Some("Bearer good-token"))?
+        assert got.subject == "alice"
+        assert got.role == "admin"
+
+        let .Err(missing) = try authenticate(.None) else { assert false; return }
+        let missing_prob = http.Problem.into_problem(move missing)
+        assert missing_prob.status == .Some(401)
+
+        let .Err(bad) = try authenticate(.Some("Bearer wrong")) else { assert false; return }
+        let bad_prob = http.Problem.into_problem(move bad)
+        assert bad_prob.status == .Some(401)
+    }
+}
+
+test "property: validator always rejects out-of-range limit" (seed: u64, mut t: std.Tape) {
+    let limit = t.pick(200).to_i64() + 101
+    let v = Validator.new()
+    v.require_range_i64("limit", limit, 1, 100)
+    assert !v.is_ok()
+    assert v.error_count() == 1
+}
+
+test "property: validator accepts in-range limit" (seed: u64, mut t: std.Tape) {
+    let limit = t.pick(100).to_i64() + 1
+    let v = Validator.new()
+    v.require_range_i64("limit", limit, 1, 100)
+    assert v.is_ok()
+    assert v.error_count() == 0
+}
