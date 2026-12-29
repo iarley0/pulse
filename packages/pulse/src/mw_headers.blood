@@ -1,0 +1,109 @@
+namespace pulse;
+
+priv fn allowed(list: str, value: str) -> bool {
+    for item in list.split(",") {
+        if item.trim().eq_ignore_ascii_case(value) { return true }
+    }
+    false
+}
+
+pub fn cors(req: http.Request, config: http.CorsConfig) -> Option<http.Response> {
+    let .Some(preflight) = req.cors_preflight(config) else { return .None }
+    let origin = req.header("origin") ?? ""
+    if config.allow_origins.contains("*") || !config.allow_origins.contains(origin) { return .Some(http.Response.status_problem(403)) }
+    if req.header("access-control-request-method") is .Some(method) {
+        if !allowed(config.allow_methods, method) { return .Some(http.Response.status_problem(403)) }
+    }
+    if req.header("access-control-request-headers") is .Some(headers) {
+        for name in headers.split(",") {
+            if !allowed(config.allow_headers, name.trim()) { return .Some(http.Response.status_problem(403)) }
+        }
+    }
+    .Some(preflight)
+}
+
+@derive(Copy)
+pub struct Compression {
+    pub min_bytes: u64 = 1024
+}
+
+priv fn encoding_weight(params: Vec<str>) -> f64 {
+    if params.len() == 1 { return 1.0 }
+    let param = params[1].trim()
+    if params.len() != 2 || !param.starts_with("q=") { return 0.0 }
+    let q = std.num.parse_f64(param[2..param.len()]) ?? 0.0
+    if q >= 0.0 && q <= 1.0 { q } else { 0.0 }
+}
+
+priv fn encoding(header: str) -> str {
+    let zstd = -1.0
+    let gzip = -1.0
+    let wildcard = 0.0
+    for token in header.split(",") {
+        let parts = std.text.ascii_lower_str(token).split(";")
+        let name = parts[0].trim()
+        let weight = encoding_weight(parts)
+        if name == "zstd" { zstd = weight }
+        if name == "gzip" { gzip = weight }
+        if name == "*" { wildcard = weight }
+    }
+    if zstd < 0.0 { zstd = wildcard }
+    if gzip < 0.0 { gzip = wildcard }
+    if zstd > 0.0 && zstd >= gzip { return "zstd" }
+    if gzip > 0.0 { return "gzip" }
+    ""
+}
+
+pub fn compression(req: http.Request, move response: http.Response, config: Compression = Compression {}) -> http.Response {
+    if response.body.len() < config.min_bytes || response.body.is_empty() || response.body is .SizedEmpty
+        || response.header("content-encoding").is_some() || response.status == 206
+        || allowed(response.header("cache-control") ?? "", "no-transform") {
+        return response
+    }
+    let vary = response.header("vary") ?? ""
+    if !allowed(vary, "accept-encoding") && vary != "*" {
+        let value = if vary.is_empty() { "Accept-Encoding" } else { "$vary, Accept-Encoding" }
+        response = (move response).with_header("Vary", value)
+    }
+    let selected = encoding(req.header("accept-encoding") ?? "")
+    if selected.is_empty() { return response }
+    let bytes = if selected == "zstd" {
+        std.compress.zstd.compress(response.body.as_bytes())
+    } else {
+        std.compress.gzip.compress(response.body.as_bytes())
+    }
+    response.body = .Bytes(bytes)
+    (move response).with_header("Content-Encoding", selected)
+}
+
+@derive(Eq, Show)
+pub struct PeerInfo {
+    pub client_ip: str
+    pub proto: str
+    pub host: str
+}
+
+/// Walk the chain right to left, stopping at the first untrusted address.
+pub fn forwarded_headers(req: http.Request, direct_ip: str, trusted_proxies: Vec<str>) -> PeerInfo {
+    let peer = PeerInfo { client_ip: direct_ip.clone(), proto: "http", host: req.header("host") ?? "" }
+    if !trusted_proxies.contains(direct_ip) || (try std.sys.SocketAddr.parse_ip(direct_ip, 0)).is_err() {
+        return peer
+    }
+    if req.header("x-forwarded-for") is .Some(raw) {
+        let chain = raw.split(",")
+        let i = chain.len()
+        while i > 0 && trusted_proxies.contains(peer.client_ip) {
+            i -= 1
+            let ip = chain[i].trim()
+            if (try std.sys.SocketAddr.parse_ip(ip, 0)).is_err() { break }
+            peer.client_ip = ip
+        }
+    }
+    if req.header("x-forwarded-proto") is .Some(proto) {
+        if proto == "http" || proto == "https" { peer.proto = proto }
+    }
+    if req.header("x-forwarded-host") is .Some(host) {
+        if http.is_valid_host(host) { peer.host = host }
+    }
+    peer
+}

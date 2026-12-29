@@ -1,0 +1,181 @@
+namespace pulse;
+
+priv layer EchoApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/items/{slug}", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        http.unmatched_response(req) ?? http.Response.ok("response")
+    }
+}
+
+test "deadline returns 504 on expiry and forwards timely replies" {
+    provide { std.tasks.Tasks.Deterministic, EchoApp, Deadline(std.time.millis(10)) } {
+        let r = http.call(.Get, "/items/secret")
+        assert r.status == 200
+    }
+    provide { std.tasks.Tasks.Deterministic, EchoApp, Deadline(std.time.millis(0)) } {
+        let r = http.call(.Get, "/items/secret")
+        assert r.status == 504
+    }
+}
+
+test "real task pool dispatch" {
+    provide { std.tasks.PoolTasks, EchoApp, Deadline(std.time.seconds(3)) } {
+        assert http.call(.Get, "/items/test").status == 200
+    }
+}
+
+priv fn example_policy() -> Middleware {
+    Middleware {
+        max_body_bytes: 4,
+        cors: http.CorsConfig {
+            allow_origins: ["https://example.org"],
+            allow_methods: "GET, POST",
+            allow_headers: "Content-Type, X-Request-Id",
+        },
+    }
+}
+
+priv layer ExampleRoutes: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        nest(mut b, "/v1", [Route { method: .Post, path: "/items/{slug}", id: 1 }])?
+        b.add(.Get, "/v10/info", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if in_group(req, "/v1") {
+            http.Response.ok(std.text.repeat("hello", 300)).with_header("X-Group", "matched")
+        } else {
+            http.Response.ok("ok")
+        }
+    }
+}
+
+test "request id, JSON log and route-only group cover matched and unmatched requests" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, LogSink.Memory, ExampleRoutes, Stack(example_policy()) } {
+        let r = http.call(.Post, "/v1/items/private?password=bad", "X-Request-Id: abc-123", "1234")
+        assert r.status == 200
+        assert r.header("x-request-id") == .Some("abc-123")
+        assert r.header("x-group") == .Some("matched")
+        let other = http.call(.Get, "/v10/info", "X-Request-Id: bad id")
+        assert other.header("x-group").is_none()
+        assert (other.header("x-request-id") ?? "").len() == 32
+        let miss = http.call(.Get, "/secret")
+        assert miss.status == 404 && miss.header("x-group").is_none()
+        assert miss.header("x-request-id").is_some()
+        let wrong = http.call(.Get, "/v1/items/private")
+        assert wrong.status == 405 && wrong.header("allow").is_some()
+        let lines = LogSink.entries()
+        assert lines.len() == 4
+        assert !lines[0].contains("private") && !lines[0].contains("password")
+        let entry = std.json.decode<LogEntry>(lines[0])?
+        assert entry.route == "/v1/items/{slug}" && entry.status == 200
+        assert entry.latency_ms == 0 && entry.method == "POST" && entry.request_id == "abc-123"
+        assert !lines[2].contains("secret")
+        assert std.json.decode<LogEntry>(lines[3])?.status == 405
+    }
+}
+
+test "cors checks preflight method and headers, and body limit precedes the route" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, LogSink.Memory, ExampleRoutes, Stack(example_policy()) } {
+        let origin = "Origin: https://example.org"
+        let r = http.call(.Options, "/v1/items/x", "$origin\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type")
+        assert r.status == 204
+        assert r.header("access-control-allow-origin") == .Some("https://example.org")
+        assert r.header("access-control-allow-methods") == .Some("GET, POST")
+        assert r.header("access-control-allow-headers") == .Some("Content-Type, X-Request-Id")
+        assert http.call(.Options, "/", "$origin\r\nAccess-Control-Request-Method: DELETE").status == 403
+        assert http.call(.Options, "/", "$origin\r\nAccess-Control-Request-Headers: invalid").status == 403
+        assert http.call(.Options, "/", "Origin: https://other.org").status == 403
+        let denied = http.call(.Post, "/v1/items/x", origin, "12345")
+        assert denied.status == 413 && denied.content_type == "application/problem+json"
+        assert denied.header("access-control-allow-origin").is_some()
+        assert denied.header("x-group").is_none()
+    }
+}
+
+test "compression negotiates q weights, round trips, varies, and skips small or encoded responses" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, LogSink.Memory, ExampleRoutes, Stack(example_policy()) } {
+        let path = "/v1/items/x"
+        let r = http.call(.Post, path, "Accept-Encoding: gzip, zstd\r\nOrigin: https://example.org")
+        assert r.header("content-encoding") == .Some("zstd")
+        let vary = r.header("vary") ?? ""
+        assert vary.contains("Accept-Encoding") && vary.contains("Origin")
+        let decoded = std.compress.zstd.decompress(r.body.as_bytes(), 1500)?
+        assert std.text.from_utf8(decoded)? == std.text.repeat("hello", 300)
+        let g = http.call(.Post, path, "Accept-Encoding: gzip;q=0.8, zstd;q=0")
+        assert g.header("content-encoding") == .Some("gzip")
+        assert std.compress.gzip.decompress(g.body.as_bytes(), 1500)? == decoded
+        assert http.call(.Post, path, "Accept-Encoding: *;q=0").header("content-encoding").is_none()
+        assert http.call(.Get, "/v10/info", "Accept-Encoding: gzip").header("content-encoding").is_none()
+    }
+    let req = sample_request("/")?
+    let original = http.Response.ok("already encoded").with_header("Content-Encoding", "br")
+    let same = compression(req, move original, Compression { min_bytes: 1 })
+    assert same.header("content-encoding") == .Some("br")
+}
+
+priv layer ProxyApp(peer: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = ServerConfig { trusted_proxies: ["10.0.0.1", "10.0.0.2"] }
+        let info = config.peer_info(req, peer)
+        http.Response.ok("${info.proto}://${info.host} ${info.client_ip}")
+    }
+}
+
+test "forwarded headers trust the direct peer and stop at the first untrusted hop" {
+    let headers = "X-Forwarded-For: 192.0.2.1, 192.0.2.2, 10.0.0.2\r\nX-Forwarded-Host: app.local\r\nX-Forwarded-Proto: https"
+    provide { ProxyApp("10.0.0.1") } {
+        let r = http.call(.Get, "/", headers)
+        assert std.text.from_utf8_slice(r.body.as_bytes())? == "https://app.local 192.0.2.2"
+        let bad = http.call(.Get, "/", "X-Forwarded-For: bad\r\nX-Forwarded-Host: bad host\r\nX-Forwarded-Proto: file")
+        assert std.text.from_utf8_slice(bad.body.as_bytes())? == "http://localhost 10.0.0.1"
+    }
+    provide { ProxyApp("192.0.2.3") } {
+        let r = http.call(.Get, "/", headers)
+        assert std.text.from_utf8_slice(r.body.as_bytes())? == "http://localhost 192.0.2.3"
+    }
+}
+
+priv layer SlowApp: http.App needs { std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 1)? }
+    fn handle(mut _req: http.Request) -> http.Response {
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+        http.Response.ok("late")
+    }
+}
+
+test "positive deadline cancels a sleeping handler" {
+    provide { std.tasks.Tasks.Deterministic, SlowApp, Deadline(std.time.millis(5)) } {
+        let response = http.call(.Get, "/")
+        assert response.status == 504
+        assert response.content_type == "application/problem+json"
+    }
+}
+
+test "body limit checks declared and buffered lengths independently" {
+    let req = sample_request("/", "large")?
+    req.head.content_length = 0
+    let .Err(actual) = try body_limit(req, 4) else { assert false; return }
+    assert actual.answer.status == 413
+    req.head.content_length = 6
+    let .Err(declared) = try body_limit(req, 5) else { assert false; return }
+    assert declared.answer.status == 413
+    body_limit(req, 6)?
+}
+
+test "a group policy only runs on matches inside its prefix" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic,
+        LogSink.Memory, EchoApp, Group("/items", example_policy()) } {
+        let matched = http.call(.Get, "/items/x")
+        assert matched.header("x-request-id").is_some()
+        let miss = http.call(.Get, "/missing")
+        assert miss.status == 404 && miss.header("x-request-id").is_none()
+        let wrong = http.call(.Post, "/items/x")
+        assert wrong.status == 405 && wrong.header("x-request-id").is_none()
+        assert LogSink.entries().len() == 1
+    }
+}

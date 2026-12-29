@@ -1,0 +1,130 @@
+namespace pulse;
+
+// Explore the real dispatcher over the product of routing, credentials and
+// payload boundaries. Mark entry before each operation, even when it fails.
+priv fn guarded(req: http.Request) -> http.Response needs { AuthVerifier, LogSink } fails { http.Answered } {
+    let _ = authorize(req)?
+    LogSink.emit("parser")
+    let _ = req.json<i64>()?
+    LogSink.emit("handler")
+    http.Response.no_content()
+}
+
+priv layer Protected: http.App needs { AuthVerifier, LogSink } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/guard", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        LogSink.emit("route-in")
+        let response = try { guarded(req)? } catch { e => e.answer }
+        LogSink.emit("route-out")
+        response
+    }
+}
+
+// Requests in the model omit X-Request-Id. Generating it marks global entry.
+priv layer TraceEntry: std.sys.Random needs { std.sys.Random, LogSink } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        LogSink.emit("global-in")
+        std.sys.Random.bytes(n)?
+    }
+}
+
+@derive(Copy)
+struct PipelineModel {}
+
+@derive(Eq, Hash)
+struct Observation {
+    route: u8
+    credential: u8
+    size: u8
+    status: u16
+    global: bool
+    trace: Vec<str>
+}
+
+@derive(Copy)
+struct RequestCase {
+    route: u8
+    credential: u8
+    size: u8
+}
+
+priv fn observe(input: RequestCase) -> Observation
+    needs { http.App, std.sys.Clock, std.sys.Random, std.tasks.Tasks, LogSink } {
+    let method = if input.route == 2 { http.Method.Get } else { http.Method.Post }
+    let path = if input.route == 1 { "/missing" } else { "/guard" }
+    let auth = match input.credential {
+        0 => "",
+        1 => "Authorization: Bearer wrong",
+        _ => "Authorization: Bearer valid",
+    }
+    provide { TraceEntry, Stack(Middleware { max_body_bytes: 2 }) } {
+        let r = http.call(method, path, auth, std.text.repeat("1", input.size.to_u64()))
+        let trace = LogSink.entries()
+        let last = trace.pop() ?? ""
+        let global = match try std.json.decode<LogEntry>(last) {
+            .Ok(entry) => entry.status == r.status && r.header("x-request-id") == .Some(entry.request_id),
+            .Err(_) => false,
+        }
+        Observation {
+            route: input.route, credential: input.credential, size: input.size,
+            status: r.status, global, trace,
+        }
+    }
+}
+
+impl verify.Model<Option<Observation>, RequestCase> for PipelineModel {
+    fn init(_m: PipelineModel, mut out: Vec<Option<Observation>>) {
+        out.push(.None)
+    }
+
+    fn actions(_m: PipelineModel, s: Option<Observation>, mut out: Vec<RequestCase>) {
+        if s.is_some() { return }
+        for route in 0..3 {
+            for credential in 0..3 {
+                for size in 1..4 {
+                    out.push(RequestCase { route: route.to_u8(), credential: credential.to_u8(), size: size.to_u8() })
+                }
+            }
+        }
+    }
+
+    fn step(_m: PipelineModel, _s: Option<Observation>, input: RequestCase) -> Option<Option<Observation>> {
+        let user = Principal { subject: "test", role: "test" }
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic,
+            LogSink.Memory, AuthVerifier.Static("valid", user), Protected } {
+            .Some(.Some(observe(input)))
+        }
+    }
+
+    fn check(_m: PipelineModel, state: Option<Observation>, mut broken: Vec<verify.FailureId>) {
+        let .Some(s) = state else { return }
+        let routed = s.route == 0 && s.size <= 2
+        let authorized = routed && s.credential == 2
+        if s.trace.contains("handler") != authorized || (routed && !authorized && s.status != 401) {
+            broken.push(verify.FailureId.invariant("auth", .Custom("unguarded handler")))
+        }
+        if s.trace.contains("parser") != authorized || (s.size > 2 && s.status != 413) {
+            broken.push(verify.FailureId.invariant("body_limit", .Custom("unexpected parser entry")))
+        }
+        let expected: Vec<str> = if authorized {
+            ["global-in", "route-in", "parser", "handler", "route-out"]
+        } else if routed {
+            ["global-in", "route-in", "route-out"]
+        } else {
+            ["global-in"]
+        }
+        if !s.global || s.trace != expected || (s.size <= 2 && ((s.route == 1 && s.status != 404) || (s.route == 2 && s.status != 405))) {
+            broken.push(verify.FailureId.invariant("order", .Custom("global/route nesting")))
+        }
+    }
+}
+
+test "verify auth, pre-decode body limit and global/route order" {
+    let spec = verify.spec<PipelineModel, Option<Observation>, RequestCase>(PipelineModel {})
+    let result = spec.try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    let .Proved { stats: .Graph { states, edges, .. } } = result.verdict else { assert false; return }
+    assert states == 28 && edges == 27
+}

@@ -1,0 +1,112 @@
+namespace pulse;
+
+@derive(Copy)
+pub struct TestClient {}
+
+pub struct TestRequest {
+    priv request: http.ClientRequest
+}
+
+pub struct TestResponse {
+    pub response: http.ClientResponse
+}
+
+priv fn start_request(method: http.Method, path: str) -> TestRequest {
+    TestRequest { request: http.ClientRequest.new(method, "http://localhost$path") }
+}
+
+pub fn TestClient.get(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Get, path)
+}
+
+pub fn TestClient.post(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Post, path)
+}
+
+pub fn TestClient.put(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Put, path)
+}
+
+pub fn TestClient.patch(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Patch, path)
+}
+
+pub fn TestClient.delete(_client: TestClient, path: str) -> TestRequest {
+    start_request(.Delete, path)
+}
+
+pub fn TestRequest.header(move r: TestRequest, name: str, value: str) -> TestRequest fails { http.InvalidHeader } {
+    TestRequest { request: (move r.request).with_header(name, value)? }
+}
+
+pub fn TestRequest.bearer(move r: TestRequest, token: str) -> TestRequest fails { http.InvalidHeader } {
+    TestRequest { request: (move r.request).with_bearer(token)? }
+}
+
+pub fn TestRequest.query(move r: TestRequest, key: str, value: str) -> TestRequest {
+    let delimiter = if r.request.url.contains("?") { "&" } else { "?" }
+    r.request.url.push(delimiter)
+    std.url.encode_component(mut r.request.url, key)
+    r.request.url.push("=")
+    std.url.encode_component(mut r.request.url, value)
+    r
+}
+
+pub fn TestRequest.json<T: std.Json>(move r: TestRequest, payload: T) -> TestRequest {
+    TestRequest { request: (move r.request).with_json(payload) }
+}
+
+pub fn TestRequest.raw_body(move r: TestRequest, content_type: str, move bytes: Vec<u8>) -> TestRequest fails { http.InvalidHeader } {
+    let request = (move r.request).with_header("Content-Type", content_type)?
+    TestRequest { request: (move request).with_bytes_body(move bytes) }
+}
+
+pub fn TestRequest.send(move r: TestRequest) -> TestResponse needs { http.App } fails { http.ClientError } {
+    provide { http.Call.Loopback } {
+        TestResponse { response: http.Call.execute(r.request)? }
+    }
+}
+
+pub fn TestResponse.assert_status(r: TestResponse, code: u16) needs { std.test.Asserts } {
+    std.test.assert_eq("HTTP status", r.response.status, code)
+}
+
+pub fn TestResponse.assert_header(r: TestResponse, name: str, expected: str) needs { std.test.Asserts } {
+    std.test.assert_eq(name, r.response.header(name), .Some(expected.clone()))
+}
+
+pub fn TestResponse.assert_header_contains(r: TestResponse, name: str, needle: str) needs { std.test.Asserts } {
+    let .Some(value) = r.response.header(name) else { std.test.fail_msg("missing header: $name"); return }
+    std.test.assert_msg(value.contains(needle), "expected $name to contain $needle")
+}
+
+pub fn TestResponse.assert_json<T: std.Json>(r: TestResponse) -> T needs { std.test.Asserts } fails { http.ClientError } {
+    r.assert_header_contains("content-type", "json")
+    r.response.json<T>()?
+}
+
+pub fn TestResponse.assert_problem(r: TestResponse, expected_status: u16) -> ValidationProblem
+    needs { std.test.Asserts } fails { http.ClientError } {
+    r.assert_status(expected_status)
+    r.assert_header("content-type", "application/problem+json")
+    if (try r.response.json<ValidationProblem>()) is .Ok(problem) {
+        assert problem.status == expected_status
+        return problem
+    }
+    let base = r.response.json<http.ProblemDetails>()?
+    assert base.status == .Some(expected_status)
+    ValidationProblem {
+        kind: base.kind, title: base.title, status: expected_status,
+        detail: base.detail, instance: base.instance, errors: [],
+    }
+}
+
+priv fn sample_request(target: str, body: str = "", media: str = "application/json") -> http.Request fails { http.Answered } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST $target HTTP/1.1\r\nHost: local\r\nContent-Type: $media\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, rx.len()) else {
+        fail rejected(400, "Malformed test request")
+    }
+    http.Request.from_wire(req, move rx)
+}

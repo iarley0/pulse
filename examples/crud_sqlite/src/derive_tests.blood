@@ -1,0 +1,18 @@
+@derive(pulse.Validate)
+struct AnnotatedInput {
+    @pulse.Validate(non_empty: true) name: str
+    @pulse.Validate(min: 1, max: 5) count: i64
+}
+
+@derive(Copy, pulse.HttpProblem)
+enum ResourceError {
+    @pulse.HttpProblem(status: 404) Resource
+    @pulse.HttpProblem(status: 409) Duplicate
+}
+
+test "derive external validation and exhaustive domain error conversion" {
+    let v = pulse.validate(AnnotatedInput { name: "", count: 9 })
+    assert v.error_count() == 2
+    assert http.Response.problem(ResourceError.Resource).status == 404
+    assert http.Response.problem(ResourceError.Duplicate).status == 409
+}

@@ -1,0 +1,51 @@
+namespace pulse;
+
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080
+    pub read_timeout: std.time.Duration = std.time.seconds(30)
+    pub write_timeout: std.time.Duration = std.time.seconds(30)
+    pub max_body_bytes: u64 = 1_048_576
+    pub shutdown_grace_period: std.time.Duration = std.time.seconds(5)
+    pub trusted_proxies: Vec<str> = []
+}
+
+/// Use the connection address supplied by the transport, never an HTTP header.
+pub fn ServerConfig.peer_info(config: ServerConfig, req: http.Request, direct_ip: str) -> PeerInfo {
+    forwarded_headers(req, direct_ip, config.trusted_proxies)
+}
+
+priv fn server_options(config: ServerConfig) -> http.ServeOptions fails { std.sys.IoError } {
+    let host = std.sys.Ipv4Addr.parse(config.host) ?? fail std.sys.io(.Invalid, "host")
+    if config.read_timeout.ns < 1_000_000 || config.write_timeout.ns < 1_000_000 || config.shutdown_grace_period.ns < 0 {
+        fail std.sys.io(.Invalid, "server timeout")
+    }
+    for ip in config.trusted_proxies {
+        let _ = std.sys.SocketAddr.parse_ip(ip, 0) ?? fail std.sys.io(.Invalid, "trusted proxy")
+    }
+    http.ServeOptions {
+        addr: host.bits(),
+        config: http.Config {
+            max_body: config.max_body_bytes,
+            idle_ms: config.read_timeout.ns.to_u64() / 1_000_000,
+            write_ms: config.write_timeout.ns.to_u64() / 1_000_000,
+        },
+        drain_ms: config.shutdown_grace_period.ns.to_u64() / 1_000_000,
+    }
+}
+
+/// Run the HTTP/1.1 reactor until SIGINT or SIGTERM, then drain active connections.
+pub fn serve(config: ServerConfig)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let options = server_options(config)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let listener = http.listen_on(options.addr, config.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { Deadline(config.write_timeout) } {
+        scope {
+            http.serve_on_signals(listener, signals, options) { _ => http.TickAction.Continue }?
+        }
+    }
+}

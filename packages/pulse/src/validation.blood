@@ -130,3 +130,9 @@ pub fn Validator.into_error_response(move v: Validator, instance: str) -> Option
     let problem = v.into_problem(instance)
     .Some(http.Response.problem_json(422, problem))
 }
+
+/// Accumulate a failed refinement while retaining the checked value on success.
+pub fn check_refined<T>(mut v: Validator, field: str, code: str, message: str, move value: Option<T>) -> Option<T> {
+    v.check(value.is_some(), field, code, message)
+    value
+}
